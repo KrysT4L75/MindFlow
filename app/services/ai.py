@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Iterable
 
@@ -70,6 +71,9 @@ class AiClient:
         if provider == "openai":
             return self._openai(messages, stream=False)
         return self._mock(messages)
+
+    async def complete_async(self, messages: list[AiMessage]) -> str:
+        return await asyncio.to_thread(self.complete, messages)
 
     async def stream(self, messages: list[AiMessage]):
         provider = self.settings.ai_provider.lower()
@@ -153,6 +157,14 @@ class AiClient:
     def _mock(self, messages: list[AiMessage]) -> str:
         last = next((m.content for m in reversed(messages) if m.role == "user"), "")
         system = " ".join(m.content for m in messages if m.role == "system")
+        if "SafetyAgent 输出审查器" in system:
+            from app.services.output_guard import evaluate_output_text
+
+            decision = evaluate_output_text(last, RiskLevel.HIGH, require_non_empty=True)
+            return json.dumps(
+                {"approved": decision.approved, "reason": decision.reason},
+                ensure_ascii=False,
+            )
         if "严格 JSON" in system:
             if has_high_risk_signal(last):
                 return '{"emotion":"HIGH_RISK","emotionScore":4.0,"risk":"HIGH","confidence":0.95,"summary":"检测到明确高风险表达"}'

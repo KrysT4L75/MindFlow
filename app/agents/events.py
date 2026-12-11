@@ -124,6 +124,7 @@ class CollaborationBlackboard:
     session_id: str = ""
     user_input: str = ""
     model_input: str = ""
+    is_new_session: bool = False
     tasks: dict[str, AgentTask] = field(default_factory=dict)
     messages: tuple[AgentMessage, ...] = field(default_factory=tuple)
     artifacts: tuple[AgentArtifact, ...] = field(default_factory=tuple)

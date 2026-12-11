@@ -110,21 +110,29 @@ class EventDrivenCoordinator:
         )
         intent = _intent_value(board)
         risk = _risk_value(board)
-        needs_context = intent in {IntentType.CONSULT, IntentType.RISK} or risk in {RiskLevel.MEDIUM, RiskLevel.HIGH}
+        has_intent = board.latest_artifact("intent") is not None
+        has_risk = board.latest_artifact("risk") is not None
+        is_hard_high_risk = _hard_high_risk(board.user_input)
+        context_ready_to_create = (has_intent and has_risk) or is_hard_high_risk
+        needs_full_context = (
+            intent in {IntentType.CONSULT, IntentType.RISK}
+            or risk in {RiskLevel.MEDIUM, RiskLevel.HIGH}
+            or is_hard_high_risk
+        )
         board = self._ensure_task_for_missing_artifact(
             board,
             artifact_kind="context",
             task_id="task:gather-context",
-            title="Gather contextual evidence",
+            title="Gather contextual evidence" if needs_full_context else "Load lightweight chat history",
             capability=AgentCapability.CONTEXT,
-            priority=TaskPriority.CRITICAL if risk == RiskLevel.HIGH else TaskPriority.NORMAL,
-            condition=needs_context,
+            priority=TaskPriority.CRITICAL if risk == RiskLevel.HIGH or is_hard_high_risk else TaskPriority.NORMAL,
+            condition=board.user_input != "" and context_ready_to_create,
         )
         has_response = board.latest_artifact("response_proposal") is not None
         can_request_response = force_response or (
-            board.latest_artifact("intent") is not None
-            and board.latest_artifact("risk") is not None
-            and (not needs_context or board.latest_artifact("context") is not None or risk == RiskLevel.HIGH)
+            has_intent
+            and has_risk
+            and (board.latest_artifact("context") is not None or risk == RiskLevel.HIGH)
         )
         board = self._ensure_task_for_missing_artifact(
             board,

@@ -63,8 +63,14 @@ class MindBridgeAgentHarness:
     def run(self, user: UserAccount, request: ChatRequest) -> AgentHarnessOutcome:
         original_input = request.message.strip()
         model_input = self.privacy.sanitize(original_input) #数据脱敏
-        session = self._resolve_session(user, request.sessionId, original_input)
-        agent_run = create_agent_runtime(self.db, self.settings).run(user, session, original_input, model_input)  
+        session, is_new_session = self._resolve_session(user, request.sessionId, original_input)
+        agent_run = create_agent_runtime(self.db, self.settings).run(
+            user,
+            session,
+            original_input,
+            model_input,
+            is_new_session=is_new_session,
+        )
         #create_agent_runtime(self.db, self.settings)在factory.py，把多agent的运行引擎生成出来，初始化的时候连好所有数据库、客户端、知识库、redis记忆等等
         #create_agent_runtime(self.db, self.settings)在factory.py返回的是return EventDrivenAgentRuntimeService(db, settings)
         #.run(user, session, original_input, model_input)（在 event_driven_runtime.py），触发后就按顺序干 4 件事：
@@ -76,7 +82,7 @@ class MindBridgeAgentHarness:
         self.save_message(user, session, MessageRole.USER, original_input)
 
         report = self._create_report(user, session, original_input, agent_run)
-        risk_level = report.risk_level if report is not None else None
+        risk_level = report.risk_level if report is not None else agent_run.risk_level.value
         trace = AgentTraceService(self.db).save_run(
             user=user,
             session=session,
@@ -86,7 +92,10 @@ class MindBridgeAgentHarness:
             agent_run=agent_run,
             report_id=report.id if report is not None else None,
         )
-        tool_plan = AgentToolPlan(report_id=report.id if report is not None else None, risk_level=risk_level)
+        tool_plan = AgentToolPlan(
+            report_id=report.id if report is not None else None,
+            risk_level=report.risk_level if report is not None else None,
+        )
         return AgentHarnessOutcome(
             session=session,
             original_input=original_input,
@@ -120,17 +129,17 @@ class MindBridgeAgentHarness:
         self.db.commit()
         self.memory.append(session.public_id, role.value, content)
 
-    def _resolve_session(self, user: UserAccount, public_id: str | None, text: str) -> ChatSession:
+    def _resolve_session(self, user: UserAccount, public_id: str | None, text: str) -> tuple[ChatSession, bool]:
         if public_id:
             session = self.db.query(ChatSession).filter(ChatSession.public_id == public_id, ChatSession.user_id == user.id).first()
             if session is None:
                 raise ValueError("Session not found")
-            return session
+            return session, False
         session = ChatSession(public_id=uuid.uuid4().hex, user_id=user.id, title=text[:36])
         self.db.add(session)
         self.db.commit()
         self.db.refresh(session)
-        return session
+        return session, True
 
     def _create_report(self, user: UserAccount, session: ChatSession, text: str, agent_run) -> PsychologicalReport | None:
         if not agent_run.requires_report or agent_run.assessment is None:

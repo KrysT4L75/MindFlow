@@ -199,7 +199,7 @@ class SafetyAgent(BaseAutonomousAgent):
         ),
         memory_policy="private_safety_ledger",
         model_profile="safety",
-        tool_permissions=frozenset({"llm.risk", "rules.high_risk", "response.review"}),
+        tool_permissions=frozenset({"llm.risk", "rules.high_risk", "response.review", "output.review"}),
     )
 
     def decide(self, task: AgentTask, board: CollaborationBlackboard) -> AgentDecision:
@@ -306,6 +306,13 @@ class SafetyAgent(BaseAutonomousAgent):
             events=events,
         )
 
+    def review_generated_text(self, text: str, risk: RiskLevel):
+        from app.services.output_guard import evaluate_output_text
+
+        decision = evaluate_output_text(text, risk, require_non_empty=(risk == RiskLevel.HIGH))
+        self.remember(f"output_review risk={risk.value}; approved={decision.approved}; reason={decision.reason}")
+        return decision
+
 
 class ContextAgent(BaseAutonomousAgent):
     profile = AgentProfile(
@@ -323,33 +330,48 @@ class ContextAgent(BaseAutonomousAgent):
     def decide(self, task: AgentTask, board: CollaborationBlackboard) -> AgentDecision:
         if board.latest_artifact("context"):
             return AgentDecision(False, reason="context artifact already exists")
-        risk = _risk_level(board)
-        intent = _intent(board)
         if AgentCapability.CONTEXT.value in task.required_capabilities:
             return AgentDecision(True, 0.86, "task explicitly asks for context")
-        if risk in {RiskLevel.MEDIUM, RiskLevel.HIGH} or intent in {IntentType.CONSULT, IntentType.RISK}:
-            return AgentDecision(True, 0.82, "support path needs memory, RAG, and skill context")
-        return AgentDecision(False, reason="context not necessary for current artifacts")
+        if has_high_risk_signal(board.user_input):
+            return AgentDecision(True, 0.88, "high-risk turn needs full safety context immediately")
+        if board.latest_artifact("intent") and board.latest_artifact("risk"):
+            return AgentDecision(True, 0.82, "intent and risk ready for tiered context loading")
+        return AgentDecision(False, reason="waiting for intent and risk before selecting context mode")
 
     def act(self, task: AgentTask, board: CollaborationBlackboard) -> AgentTurnResult:
         from app.services.memory import compact_history_for_prompt
+        from app.services.privacy import PrivacySanitizer
         from app.services.skills import MindBridgeSkillLibrary
 
-        history = self._load_history()
-        compacted_history, deterministic_brief = compact_history_for_prompt(history, self.services.settings, board.model_input)
-        memory_brief = self._summarize_memory(history, board.model_input, deterministic_brief)
-        model_history = self._bounded_model_history([*compacted_history, AiMessage(role="user", content=board.model_input)])
         intent = _intent(board)
         risk = _risk_level(board)
+        is_lightweight = intent == IntentType.CHAT and risk == RiskLevel.LOW
+        history = self._load_history(board)
 
         retrieved: list["SearchResult"] = []
         query = ""
         skill_context = ""
-        if intent != IntentType.CHAT or risk != RiskLevel.LOW:
+        if is_lightweight:
+            context_mode = "lightweight"
+            sanitizer = PrivacySanitizer()
+            recent_limit = max(2, int(getattr(self.services.settings, "lightweight_chat_history_messages", 8)))
+            sanitized_recent = [
+                AiMessage(role=item.role, content=sanitizer.sanitize(item.content))
+                for item in history[-recent_limit:]
+            ]
+            model_history = [*sanitized_recent, AiMessage(role="user", content=board.model_input)]
+            memory_brief = "无相关历史记忆。"
+        else:
+            context_mode = "full"
+            compacted_history, deterministic_brief = compact_history_for_prompt(history, self.services.settings, board.model_input)
+            memory_brief = self._summarize_memory(history, board.model_input, deterministic_brief)
+            model_history = self._bounded_model_history([*compacted_history, AiMessage(role="user", content=board.model_input)])
             query = self._rewrite_query(memory_brief, board.model_input)
             retrieved = self.services.knowledge.retrieve(query, self.services.settings.knowledge_top_k)
             skill_context = MindBridgeSkillLibrary.response_skill_context(intent, risk, board.user_input)
+
         payload = {
+            "contextMode": context_mode,
             "memoryBrief": memory_brief,
             "modelHistory": model_history,
             "knowledgeQuery": query,
@@ -357,7 +379,7 @@ class ContextAgent(BaseAutonomousAgent):
             "skillContext": skill_context,
             "privateMemoryKey": self.services.private_memory._key(self.name, self.services.session.public_id),
         }
-        self.remember(f"context intent={intent.value}; risk={risk.value}; retrieved={len(retrieved)}")
+        self.remember(f"context mode={context_mode}; intent={intent.value}; risk={risk.value}; retrieved={len(retrieved)}")
         return AgentTurnResult(
             artifacts=(self._artifact("context", payload, task, 0.88),),
             messages=(
@@ -367,14 +389,16 @@ class ContextAgent(BaseAutonomousAgent):
                     recipient="ResponseAgent",
                     task_id=task.id,
                     kind="CONTEXT_READY",
-                    content=f"context ready; retrieved={len(retrieved)}",
+                    content=f"context ready; mode={context_mode}; retrieved={len(retrieved)}",
                 ),
             ),
         )
 
-    def _load_history(self) -> list[AiMessage]:
+    def _load_history(self, board: CollaborationBlackboard | None = None) -> list[AiMessage]:
         from app.models.entities import ChatMessage
 
+        if board is not None and board.is_new_session:
+            return []
         history = self.services.memory.load_recent(self.services.session.public_id)
         if history:
             return history
@@ -394,7 +418,14 @@ class ContextAgent(BaseAutonomousAgent):
     def _rewrite_query(self, memory_brief: str, model_input: str) -> str:
         try:
             query = self.client().complete([
-                AiMessage(role="system", content=f"{self.profile.system_prompt}\n把学生输入改写成适合检索校园心理知识库的中文查询词，只输出查询词。"),
+                AiMessage(
+                    role="system",
+                    content=(
+                        f"{self.profile.system_prompt}\n"
+                        "把学生当前心理或情绪困扰改写成适合检索校园心理知识库的中文查询词，"
+                        "忽略历史中的编程、作业等无关日常闲聊，只输出查询词。"
+                    ),
+                ),
                 AiMessage(role="user", content=f"记忆摘要：\n{memory_brief}\n\n当前输入：\n{model_input}"),
             ]).strip()
             return (query or model_input)[:60]
@@ -443,10 +474,12 @@ class ResponseAgent(BaseAutonomousAgent):
             return AgentDecision(False, reason="response needs intent and risk artifacts")
         intent = _intent(board)
         risk = _risk_level(board)
-        if intent == IntentType.CHAT and risk == RiskLevel.LOW:
-            return AgentDecision(True, 0.78, "normal chat response can be proposed")
-        if board.latest_artifact("context") or risk == RiskLevel.HIGH:
+        if board.latest_artifact("context"):
+            if intent == IntentType.CHAT and risk == RiskLevel.LOW:
+                return AgentDecision(True, 0.78, "normal chat response with lightweight history ready")
             return AgentDecision(True, 0.84, "support response has enough artifacts")
+        if risk == RiskLevel.HIGH:
+            return AgentDecision(True, 0.84, "high-risk response can proceed without waiting for context")
         if AgentCapability.RESPONSE.value in task.required_capabilities:
             return AgentDecision(True, 0.65, "explicit response task")
         return AgentDecision(False, reason="waiting for context")

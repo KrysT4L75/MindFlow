@@ -45,6 +45,25 @@ class AgentTraceService:
         self.db.refresh(trace)
         return trace
 
+    def record_output_guard(self, trace_id: int | None, audit: dict[str, Any]) -> AgentRunTrace | None:
+        if trace_id is None:
+            return None
+        trace = self.db.get(AgentRunTrace, trace_id)
+        if trace is None:
+            return None
+        try:
+            entries = json.loads(trace.agent_steps_json or "[]")
+            if not isinstance(entries, list):
+                entries = []
+        except json.JSONDecodeError:
+            entries = []
+        entries.append(audit)
+        trace.agent_steps_json = _json(entries)
+        self.db.add(trace)
+        self.db.commit()
+        self.db.refresh(trace)
+        return trace
+
 
 def _json(value: Any) -> str:
     return json.dumps(_to_jsonable(value), ensure_ascii=False, default=str)

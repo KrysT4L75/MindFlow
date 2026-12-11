@@ -70,6 +70,11 @@ class Settings(BaseSettings):
     memory_compaction_enabled: bool = True
     memory_compaction_recent_messages: int = 8
     memory_summary_max_chars: int = 500
+    lightweight_chat_history_messages: int = 8
+    output_guard_enabled: bool = True
+    output_guard_llm_review_enabled: bool = True
+    high_risk_stream_chunk_size: int = 4
+    high_risk_stream_delay_seconds: float = 0.02
     smtp_host: str = ""
     smtp_port: int = 587
     smtp_username: str = ""

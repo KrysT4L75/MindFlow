@@ -49,7 +49,14 @@ class EventDrivenAgentRuntimeService:
         self.model_registry = AgentModelRegistry(settings)
         self.private_memory = AgentPrivateMemory(settings)
 
-    def run(self, user: UserAccount, session: ChatSession, original_input: str, model_input: str) -> AgentRunResult:
+    def run(
+        self,
+        user: UserAccount,
+        session: ChatSession,
+        original_input: str,
+        model_input: str,
+        is_new_session: bool = False,
+    ) -> AgentRunResult:
         services = AgentRuntimeServices(
             db=self.db,
             settings=self.settings,
@@ -74,6 +81,7 @@ class EventDrivenAgentRuntimeService:
             session_id=session.public_id,
             user_input=original_input,
             model_input=model_input,
+            is_new_session=is_new_session,
         )
         board = board.append_event(
             AgentEvent(

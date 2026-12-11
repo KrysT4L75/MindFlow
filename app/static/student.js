@@ -318,6 +318,11 @@ async function sendMessage(event) {
           assistant.textContent = raw;
           els.messages.scrollTop = els.messages.scrollHeight;
         }
+        if (eventData.type === "replace") {
+          raw = eventData.content || "";
+          assistant.textContent = raw;
+          els.messages.scrollTop = els.messages.scrollHeight;
+        }
         if (eventData.type === "error") {
           streamFailed = true;
           if (!raw) assistant.textContent = eventData.message || "MCP 工具调用失败";
