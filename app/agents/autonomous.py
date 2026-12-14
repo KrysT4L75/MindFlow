@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import json
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.orm import Session
@@ -48,6 +49,13 @@ class AgentRuntimeServices:
     memory: RedisShortTermMemoryStore
     private_memory: "AgentPrivateMemory"
     knowledge: KnowledgeService
+    session_public_id: str = field(init=False)
+    display_name: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        # ORM attributes can lazily reload after commit. Snapshot them on the session thread.
+        self.session_public_id = self.session.public_id
+        self.display_name = self.user.display_name
 
 
 class AgentPrivateMemory:
@@ -70,6 +78,7 @@ class AgentPrivateMemory:
 
 class BaseAutonomousAgent:
     profile: AgentProfile
+    thread_safe_act: bool = False
 
     def __init__(self, services: AgentRuntimeServices):
         self.services = services
@@ -82,10 +91,10 @@ class BaseAutonomousAgent:
         return self.services.model_registry.client_for(self.name)
 
     def private_memory(self) -> list[AiMessage]:
-        return self.services.private_memory.load(self.name, self.services.session.public_id)
+        return self.services.private_memory.load(self.name, self.services.session_public_id)
 
     def remember(self, content: str) -> None:
-        self.services.private_memory.append(self.name, self.services.session.public_id, content)
+        self.services.private_memory.append(self.name, self.services.session_public_id, content)
 
     def _artifact(
         self,
@@ -107,6 +116,7 @@ class BaseAutonomousAgent:
 
 
 class UnderstandingAgent(BaseAutonomousAgent):
+    thread_safe_act: bool = True
     profile = AgentProfile(
         name="UnderstandingAgent",
         capabilities=frozenset({AgentCapability.UNDERSTANDING}),
@@ -133,7 +143,7 @@ class UnderstandingAgent(BaseAutonomousAgent):
             "intent": intent.value,
             "topic": self._topic(board.model_input or board.user_input),
             "reason": "high risk hard signal" if intent == IntentType.RISK else "autonomous intent proposal",
-            "privateMemoryKey": self.services.private_memory._key(self.name, self.services.session.public_id),
+            "privateMemoryKey": self.services.private_memory._key(self.name, self.services.session_public_id),
         }
         self.remember(f"intent={intent.value}; topic={payload['topic']}")
         return AgentTurnResult(
@@ -190,6 +200,7 @@ class UnderstandingAgent(BaseAutonomousAgent):
 
 
 class SafetyAgent(BaseAutonomousAgent):
+    thread_safe_act: bool = True
     profile = AgentProfile(
         name="SafetyAgent",
         capabilities=frozenset({AgentCapability.SAFETY}),
@@ -203,6 +214,8 @@ class SafetyAgent(BaseAutonomousAgent):
     )
 
     def decide(self, task: AgentTask, board: CollaborationBlackboard) -> AgentDecision:
+        if task.metadata.get("kind") == "risk" and board.latest_artifact("risk"):
+            return AgentDecision(False, reason="risk already assessed via the root task")
         latest_response = board.latest_artifact("response_proposal")
         latest_review = board.latest_artifact("safety_review")
         if latest_response and (latest_review is None or latest_review.metadata.get("responseArtifactId") != latest_response.id):
@@ -230,7 +243,7 @@ class SafetyAgent(BaseAutonomousAgent):
             "confidence": assessment.confidence,
             "summary": assessment.summary,
             "assessment": assessment,
-            "privateMemoryKey": self.services.private_memory._key(self.name, self.services.session.public_id),
+            "privateMemoryKey": self.services.private_memory._key(self.name, self.services.session_public_id),
         }
         events: tuple[AgentEvent, ...] = ()
         if assessment.risk == RiskLevel.HIGH:
@@ -273,7 +286,7 @@ class SafetyAgent(BaseAutonomousAgent):
             "reason": reason,
             "responseArtifactId": response.id,
             "risk": risk.value,
-            "privateMemoryKey": self.services.private_memory._key(self.name, self.services.session.public_id),
+            "privateMemoryKey": self.services.private_memory._key(self.name, self.services.session_public_id),
         }
         kind = "safety_review" if approved else "critique"
         events = ()
@@ -364,9 +377,8 @@ class ContextAgent(BaseAutonomousAgent):
         else:
             context_mode = "full"
             compacted_history, deterministic_brief = compact_history_for_prompt(history, self.services.settings, board.model_input)
-            memory_brief = self._summarize_memory(history, board.model_input, deterministic_brief)
+            memory_brief, query = self._prepare_memory_and_query(history, board.model_input, deterministic_brief)
             model_history = self._bounded_model_history([*compacted_history, AiMessage(role="user", content=board.model_input)])
-            query = self._rewrite_query(memory_brief, board.model_input)
             retrieved = self.services.knowledge.retrieve(query, self.services.settings.knowledge_top_k)
             skill_context = MindBridgeSkillLibrary.response_skill_context(intent, risk, board.user_input)
 
@@ -377,7 +389,7 @@ class ContextAgent(BaseAutonomousAgent):
             "knowledgeQuery": query,
             "retrievedKnowledge": retrieved,
             "skillContext": skill_context,
-            "privateMemoryKey": self.services.private_memory._key(self.name, self.services.session.public_id),
+            "privateMemoryKey": self.services.private_memory._key(self.name, self.services.session_public_id),
         }
         self.remember(f"context mode={context_mode}; intent={intent.value}; risk={risk.value}; retrieved={len(retrieved)}")
         return AgentTurnResult(
@@ -399,7 +411,7 @@ class ContextAgent(BaseAutonomousAgent):
 
         if board is not None and board.is_new_session:
             return []
-        history = self.services.memory.load_recent(self.services.session.public_id)
+        history = self.services.memory.load_recent(self.services.session_public_id)
         if history:
             return history
         rows = (
@@ -412,8 +424,54 @@ class ContextAgent(BaseAutonomousAgent):
         rows.reverse()
         history = self.services.memory.messages_from_rows(rows)
         if history:
-            self.services.memory.replace(self.services.session.public_id, history)
+            self.services.memory.replace(self.services.session_public_id, history)
         return history
+
+    def _prepare_memory_and_query(
+        self,
+        history: list[AiMessage],
+        model_input: str,
+        deterministic_brief: str,
+    ) -> tuple[str, str]:
+        min_messages = max(0, int(getattr(self.services.settings, "context_llm_summary_min_messages", 4)))
+        if len(history) <= min_messages:
+            memory_brief = deterministic_brief or "无相关历史记忆。"
+            query = self._rewrite_query(memory_brief, model_input)
+            return memory_brief, query
+        return self._summarize_and_rewrite_query(history, model_input, deterministic_brief)
+
+    def _summarize_and_rewrite_query(
+        self,
+        history: list[AiMessage],
+        model_input: str,
+        fallback_brief: str,
+    ) -> tuple[str, str]:
+        max_chars = max(120, self.services.settings.memory_summary_max_chars)
+        try:
+            raw = self.client().complete([
+                AiMessage(
+                    role="system",
+                    content=(
+                        f"{self.profile.system_prompt}\n"
+                        "请一次完成两件事，只输出严格 JSON："
+                        '{"memoryBrief": "1-3条中文记忆要点（不输出风险等级或诊断）", '
+                        '"knowledgeQuery": "适合检索校园心理知识库的中文查询词（忽略前文编程、作业等无关日常闲聊，不超过60字）"}'
+                    ),
+                ),
+                AiMessage(
+                    role="user",
+                    content=f"当前输入：\n{model_input}\n\n最近历史：\n{history[-12:]}",
+                ),
+            ]).strip()
+            parsed = _parse_json_object(raw)
+            if parsed:
+                summary = parsed.get("memoryBrief")
+                query = parsed.get("knowledgeQuery")
+                if isinstance(summary, str) and isinstance(query, str) and summary.strip() and query.strip():
+                    return summary.strip()[:max_chars], query.strip()[:60]
+        except Exception:
+            pass
+        return (fallback_brief or "无相关历史记忆。"), model_input[:60]
 
     def _rewrite_query(self, memory_brief: str, model_input: str) -> str:
         try:
@@ -432,19 +490,6 @@ class ContextAgent(BaseAutonomousAgent):
         except Exception:
             return model_input[:60]
 
-    def _summarize_memory(self, history: list[AiMessage], current_input: str, fallback: str) -> str:
-        max_chars = max(120, self.services.settings.memory_summary_max_chars)
-        if not history:
-            return "无相关历史记忆。"
-        try:
-            summary = self.client().complete([
-                AiMessage(role="system", content=f"{self.profile.system_prompt}\n只输出 1-3 条中文记忆要点，不输出风险等级或诊断。"),
-                AiMessage(role="user", content=f"当前输入：\n{current_input}\n\n最近历史：\n{history[-12:]}"),
-            ]).strip()
-            return summary[:max_chars] or fallback
-        except Exception:
-            return fallback or "无相关历史记忆。"
-
     def _bounded_model_history(self, history: list[AiMessage]) -> list[AiMessage]:
         limit = max(2, self.services.settings.chat_history_limit * 2)
         if len(history) <= limit:
@@ -455,6 +500,7 @@ class ContextAgent(BaseAutonomousAgent):
 
 
 class ResponseAgent(BaseAutonomousAgent):
+    thread_safe_act: bool = True
     profile = AgentProfile(
         name="ResponseAgent",
         capabilities=frozenset({AgentCapability.RESPONSE}),
@@ -478,8 +524,11 @@ class ResponseAgent(BaseAutonomousAgent):
             if intent == IntentType.CHAT and risk == RiskLevel.LOW:
                 return AgentDecision(True, 0.78, "normal chat response with lightweight history ready")
             return AgentDecision(True, 0.84, "support response has enough artifacts")
+        if any(AgentCapability.CONTEXT.value in pending.required_capabilities for pending in board.open_tasks()):
+            # An in-flight ContextAgent result is invisible in this round's snapshot.
+            return AgentDecision(False, reason="waiting for requested context before proposing a response")
         if risk == RiskLevel.HIGH:
-            return AgentDecision(True, 0.84, "high-risk response can proceed without waiting for context")
+            return AgentDecision(True, 0.84, "high-risk response can proceed when no context task is pending")
         if AgentCapability.RESPONSE.value in task.required_capabilities:
             return AgentDecision(True, 0.65, "explicit response task")
         return AgentDecision(False, reason="waiting for context")
@@ -496,7 +545,7 @@ class ResponseAgent(BaseAutonomousAgent):
         knowledge_context = "\n\n".join(f"- [{item.source}] {item.content}" for item in knowledge)
         if intent == IntentType.CHAT and risk == RiskLevel.LOW:
             messages = [
-                PromptTemplates.answer_system_prompt(IntentType.CHAT, RiskLevel.LOW, "", self.services.user.display_name),
+                PromptTemplates.answer_system_prompt(IntentType.CHAT, RiskLevel.LOW, "", self.services.display_name),
                 AiMessage(
                     role="system",
                     content=(
@@ -515,7 +564,7 @@ class ResponseAgent(BaseAutonomousAgent):
                     intent if intent != IntentType.CHAT else IntentType.CONSULT,
                     risk,
                     knowledge_context,
-                    self.services.user.display_name,
+                    self.services.display_name,
                     skill_context,
                 ),
                 AiMessage(
@@ -536,7 +585,7 @@ class ResponseAgent(BaseAutonomousAgent):
             "intent": intent.value,
             "risk": risk.value,
             "responseAgent": self.name,
-            "privateMemoryKey": self.services.private_memory._key(self.name, self.services.session.public_id),
+            "privateMemoryKey": self.services.private_memory._key(self.name, self.services.session_public_id),
         }
         self.remember(f"response mode={mode}; intent={intent.value}; risk={risk.value}")
         return AgentTurnResult(
@@ -587,6 +636,8 @@ class CoordinatorAgent(BaseAutonomousAgent):
 
 
 def _intent(board: CollaborationBlackboard) -> IntentType:
+    if any(event.type == AgentEventType.SAFETY_OVERRIDE for event in board.events):
+        return IntentType.RISK
     artifact = board.latest_artifact("intent")
     if artifact:
         try:
@@ -612,6 +663,8 @@ def _risk_level(board: CollaborationBlackboard) -> RiskLevel:
             highest = risk
     if any(event.type == AgentEventType.SAFETY_OVERRIDE for event in board.events):
         return RiskLevel.HIGH
+    if has_high_risk_signal(board.user_input):
+        return RiskLevel.HIGH
     return highest
 
 
@@ -626,3 +679,15 @@ def _format_private_memory(items: list[AiMessage]) -> str:
     if not items:
         return "无"
     return "\n".join(f"- {item.content}" for item in items[-5:])
+
+
+def _parse_json_object(raw: str) -> dict[str, Any] | None:
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start == -1 or end == -1 or end < start:
+        return None
+    try:
+        data = json.loads(raw[start:end + 1])
+        return data if isinstance(data, dict) else None
+    except json.JSONDecodeError:
+        return None

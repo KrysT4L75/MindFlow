@@ -11,17 +11,19 @@ Web 框架：FastAPI
 配置管理：pydantic-settings，.env
 AI 接入：Ollama，本地微调 GGUF 模型，OpenAI-compatible API，Mock Provider
 Agent 编排：事件驱动黑板协作 runtime
-RAG：本地知识库切块、OpenAI Embeddings、Chroma 向量库、BM25、分数融合、本地 reranker、上下文扩展
+RAG：本地知识库切块、OpenAI Embeddings、Chroma 向量库、BM25、分数融合、可插拔重排、同章节上下文扩展
 流式输出：Server-Sent Events
 文档解析：pypdf
-Excel 台账：openpyxl
+Excel 台账：数据库登记，管理员按需用 openpyxl 导出
 邮件预警：SMTP / smtplib
 前端：原生 HTML / CSS / JavaScript
 认证：Basic Auth
 工具协议：MCP
 ```
 
-说明：当前 Python 版只保留事件驱动多 Agent runtime，入口在 `app/agents/event_driven_runtime.py`。共享返回类型定义在 `app/agents/result.py`。RAG 默认使用 Chroma 本地持久化向量库做语义召回，同时用 BM25 做关键词召回，再融合并本地 rerank；未安装 Chroma、未配置 `OPENAI_API_KEY` 或向量服务异常时，会自动回退到本地 BM25 + `hybrid_score` reranker，避免演示环境中断。
+说明：当前 Python 版只保留事件驱动多 Agent runtime，入口在 `app/agents/event_driven_runtime.py`。共享返回类型定义在 `app/agents/result.py`。默认尝试 Chroma 向量和 BM25 关键词两路召回。向量不可用时可单用 BM25，重排方式由独立配置决定。
+
+同轮独立任务共享黑板快照，UnderstandingAgent、SafetyAgent 和 ResponseAgent 可在线程池执行。使用数据库会话的 ContextAgent 留在调用线程。调度器按认领顺序写回结果。设置 AGENT_PARALLEL_ROUND_EXECUTION=false 可串行执行同一批任务。普通低风险聊天只取近期历史。完整路径在历史不超过 4 条时用规则摘要并改写查询，更长时一次生成摘要与查询。
 
 ## 目录结构
 
@@ -132,7 +134,9 @@ mindbridge-qwen2.5-7b-ft:latest
 
 应用启动时会同步 `app/knowledge/*.md` 内置默认知识库到数据库。当前默认文档覆盖校园心理支持总则、风险等级策略、焦虑恐慌、情绪低落、睡眠作息、学业压力、考试季、人际关系、新生适应、咨询转介和隐私边界等主题；如果默认 md 内容发生变化，重启后对应来源会按当前切块规则刷新入库。
 
-知识库默认优先使用 Chroma 持久化向量库，embedding 由 OpenAI `text-embedding-3-small` 提供。查询时会同时取向量候选和 BM25 候选，按配置权重融合后进入本地 reranker。没有 `OPENAI_API_KEY`、缺少 `chromadb` 或向量调用失败时，会回退到本地 BM25 + `hybrid_score` reranker：
+建库时按 Markdown 一至三级标题划分章节，聚合段落和条款，默认每块含标题最多 512 字符。超长段落优先按句切分，必要时分窗，默认重叠上限为 64 字符。在线查询复用进程内 BM25 倒排表和向量索引校验结果，仍需读取当前片段计算语料指纹。
+
+默认用本地规则重排。可选 api 或 local_onnx，后者需要单独安装 fastembed 并指定受支持且可用的模型。启用外部 API 会发送检索词和候选文本，请先确认数据可发送给该服务。默认 Top 4 时，外部重排取前 8 个候选。首位融合分至少 0.8 且领先至少 0.25 时直接走本地规则。异常或缺分也回退本地规则。管理接口显示配置，实际调用次数看 Harness 的 rerankUsage。
 
 ```env
 OPENAI_API_KEY=你的_API_Key
@@ -155,7 +159,7 @@ curl -u admin:admin123 -X POST http://127.0.0.1:8080/api/admin/knowledge/rebuild
 curl -u admin:admin123 -X POST http://127.0.0.1:8080/api/admin/knowledge/backup
 ```
 
-当 `KNOWLEDGE_VECTOR_REQUIRED=false` 时，如果 Chroma 或 embedding 服务不可用，系统会降级到本地 BM25 + 词面 rerank；设为 `true` 则启动或检索失败时直接暴露错误。
+当 `KNOWLEDGE_VECTOR_REQUIRED=false` 时，如果 Chroma 或 embedding 服务不可用，系统会降级到 BM25 召回，继续使用所选重排方式。设为 `true` 则启动或检索失败时直接暴露错误。
 
 ## 工具队列、限流与死信
 
@@ -166,7 +170,9 @@ EXCEL_REPORT
 CASE_CREATE -> ALERT_SEND
 ```
 
-Excel 写入使用进程内锁串行化，个案创建保持幂等；预警发送使用独立线程池并支持每分钟限流。失败任务会按延迟重试，超过 `TOOL_QUEUE_MAX_ATTEMPTS` 后进入 `dead_letter_records`。
+默认 EXCEL_LEDGER_MODE=database。台账任务按报告登记成功记录，管理员通过 GET /api/admin/reports/export.xlsx 导出报告，可按 risk_level、start_date、end_date 筛选。纯日期按 UTC 日界包含结束日。工作簿在内存生成后分块下载，大批量导出仍需考虑内存。file 模式兼容单机追加工作簿。
+
+队列用条件更新认领已到期的 PENDING 任务，仅更新一行的实例提交执行。约每分钟检查一次，默认回收超过 900 秒未更新的 RUNNING 任务。超时回收没有心跳和所有者校验，长耗时任务仍可能重做。预警通过独立线程池处理并按进程限流。失败达到 TOOL_QUEUE_MAX_ATTEMPTS 后进入 dead_letter_records。
 
 ```env
 TOOL_QUEUE_ENABLED=true
@@ -180,7 +186,7 @@ ALERT_EMAIL_DELIVERY_MODE=log
 
 ## 邮件预警配置
 
-高风险消息会触发心理报告，并由后端通过 MCP 工具调用完成 Excel 台账写入和邮件预警。发送邮件前需要在 `.env` 中配置 SMTP：
+高风险报告默认经队列安排台账、建案和预警，禁用队列时可走 MCP 工具路径。发送邮件前需要在 `.env` 中配置 SMTP：
 
 ```env
 SMTP_HOST=smtp.example.com
@@ -277,7 +283,7 @@ CHROMA_PERSIST_DIR=data/chroma
 CHROMA_COLLECTION_NAME=mindbridge_knowledge
 ```
 
-当 `KNOWLEDGE_VECTOR_REQUIRED=false` 时，缺少 API key 或 Chroma 不可用不会阻断聊天，系统会回退到本地 BM25 + `hybrid_score` reranker。若交付验收要求必须走 Chroma 向量检索，可设置 `KNOWLEDGE_VECTOR_REQUIRED=true`。
+当 `KNOWLEDGE_VECTOR_REQUIRED=false` 时，缺少 API key 或 Chroma 不可用不会阻断聊天，系统可回退到 BM25 召回，重排配置保持独立。若交付验收要求必须走 Chroma 向量检索，可设置 `KNOWLEDGE_VECTOR_REQUIRED=true`。
 
 ## 调用示例
 
@@ -407,7 +413,7 @@ python -m unittest discover -s tests
 
 ## Engineering Harness
 
-项目提供一键工程 harness，用 mock AI、临时 SQLite、内存短期记忆和本地输出验证核心链路：
+项目提供工程 Harness，使用模拟对话模型、临时 SQLite、内存短期记忆和日志邮件，并关闭向量检索。重排会读取环境配置。完全离线验收时将 RERANKER_PROVIDER 设为 heuristic。如果本机通过 SOCKS 代理连接，在当前 Python 环境补装 socksio。
 
 - Risk Safety Harness：高风险识别、报告生成、后台元数据不外显、工具队列入队。
 - Agent Routing Harness：通过 `MindBridgeAgentHarness` 验证 CHAT / CONSULT / RISK 路由和多 Agent 步骤。

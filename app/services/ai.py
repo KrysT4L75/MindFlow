@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import atexit
 import asyncio
 import json
+import threading
 from typing import Iterable
 
 import httpx
@@ -9,6 +11,22 @@ import httpx
 from app.core.config import Settings
 from app.core.enums import IntentType, RiskLevel
 from app.schemas.dtos import AiMessage
+
+
+_HTTP_CLIENT_LOCK = threading.Lock()
+_SYNC_HTTP_CLIENT: httpx.Client | None = None
+
+
+def get_sync_http_client() -> httpx.Client:
+    global _SYNC_HTTP_CLIENT
+    if _SYNC_HTTP_CLIENT is None or _SYNC_HTTP_CLIENT.is_closed:
+        with _HTTP_CLIENT_LOCK:
+            if _SYNC_HTTP_CLIENT is None or _SYNC_HTTP_CLIENT.is_closed:
+                _SYNC_HTTP_CLIENT = httpx.Client(
+                    limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+                )
+                atexit.register(_SYNC_HTTP_CLIENT.close)
+    return _SYNC_HTTP_CLIENT
 
 
 class PromptTemplates:
@@ -96,7 +114,11 @@ class AiClient:
             "stream": stream,
             "options": {"temperature": self.settings.ai_temperature, "num_predict": self.settings.ai_max_tokens},
         }
-        response = httpx.post(f"{self.settings.ollama_base_url}/api/chat", json=payload, timeout=60)
+        response = get_sync_http_client().post(
+            f"{self.settings.ollama_base_url}/api/chat",
+            json=payload,
+            timeout=60,
+        )
         response.raise_for_status()
         return response.json()["message"]["content"]
 
@@ -127,7 +149,12 @@ class AiClient:
             "max_tokens": self.settings.ai_max_tokens,
             "stream": stream,
         }
-        response = httpx.post(f"{self.settings.openai_base_url}/chat/completions", headers=headers, json=payload, timeout=60)
+        response = get_sync_http_client().post(
+            f"{self.settings.openai_base_url}/chat/completions",
+            headers=headers,
+            json=payload,
+            timeout=60,
+        )
         response.raise_for_status()
         return response.json()["choices"][0]["message"]["content"]
 
@@ -165,6 +192,17 @@ class AiClient:
                 {"approved": decision.approved, "reason": decision.reason},
                 ensure_ascii=False,
             )
+        if "ContextAgent" in system:
+            current = last.partition("当前输入：\n")[2].partition("\n\n最近历史：")[0].strip()
+            query = (current or last or "校园心理支持")[:60]
+            if "knowledgeQuery" in system:
+                return json.dumps(
+                    {"memoryBrief": "学生近期持续关注当前困扰，需要温和、具体的支持建议。", "knowledgeQuery": query},
+                    ensure_ascii=False,
+                )
+            if "SUFFICIENT" in system:
+                return "SUFFICIENT"
+            return query
         if "严格 JSON" in system:
             if has_high_risk_signal(last):
                 return '{"emotion":"HIGH_RISK","emotionScore":4.0,"risk":"HIGH","confidence":0.95,"summary":"检测到明确高风险表达"}'
@@ -183,10 +221,6 @@ class AiClient:
             return "我听到你最近压力很大，还影响到了睡眠，这种状态确实会让人很消耗。你可以先做两件小事：今晚把最担心的事情写成清单，先只选一个最小步骤处理；睡前 30 分钟把手机和学习任务放远一点，用缓慢呼吸或热水澡帮身体降下来。如果这种失眠持续一周以上，建议联系学校心理中心或辅导员一起看一看。"
         if "当前由 ResponseAgent 以 normal_chat mode" in system:
             return "我在。这个问题可以直接拆开来看，我们先从你最想解决的那一部分开始。"
-        if "ContextAgent" in system and "SUFFICIENT" in system:
-            return "SUFFICIENT"
-        if "ContextAgent" in system:
-            return last[:40] or "校园心理支持"
         return "我在。先把你现在最具体的困扰说出来，我们可以一步一步拆开。如果情况已经影响安全，请马上联系身边可信任的人或学校心理中心。"
 
 

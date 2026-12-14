@@ -1,18 +1,23 @@
 from __future__ import annotations
 
 import shutil
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-
-import httpx
+from typing import Any
 
 from app.core.config import Settings
 from app.models.entities import KnowledgeChunk
+from app.services.ai import get_sync_http_client
 
 
-PRIMARY_RETRIEVAL_LABEL = "Chroma vector + BM25 hybrid + local reranker"
-FALLBACK_RETRIEVAL_LABEL = "local BM25 + hybrid_score reranker"
+_CHROMA_CACHE_LOCK = threading.Lock()
+_CHROMA_COLLECTION_CACHE: dict[tuple[str, str, str], tuple[Any, Any]] = {}
+
+
+PRIMARY_RETRIEVAL_LABEL = "Chroma vector + BM25 hybrid"
+FALLBACK_RETRIEVAL_LABEL = "local BM25"
 
 
 class VectorStoreUnavailable(RuntimeError):
@@ -54,12 +59,19 @@ class ChromaKnowledgeStore:
         persist_dir = self._resolve_path(settings.chroma_persist_dir)
         persist_dir.mkdir(parents=True, exist_ok=True)
         self.persist_dir = persist_dir
-        self.client = chromadb.PersistentClient(path=str(persist_dir))
-        self.collection = self.client.get_or_create_collection(
-            name=settings.chroma_collection_name,
-            embedding_function=None,
-            metadata={"hnsw:space": "cosine", "embedding_model": settings.openai_embedding_model},
-        )
+        cache_key = (str(persist_dir.resolve()), settings.chroma_collection_name, settings.openai_embedding_model)
+        with _CHROMA_CACHE_LOCK:
+            cached = _CHROMA_COLLECTION_CACHE.get(cache_key)
+            if cached is None:
+                client = chromadb.PersistentClient(path=str(persist_dir))
+                collection = client.get_or_create_collection(
+                    name=settings.chroma_collection_name,
+                    embedding_function=None,
+                    metadata={"hnsw:space": "cosine", "embedding_model": settings.openai_embedding_model},
+                )
+                cached = (client, collection)
+                _CHROMA_COLLECTION_CACHE[cache_key] = cached
+        self.client, self.collection = cached
         self.can_embed = settings.knowledge_vector_enabled
 
     def upsert_chunks(self, chunks: list[KnowledgeChunk], embeddings: list[list[float]]) -> int:
@@ -146,7 +158,7 @@ class ChromaKnowledgeStore:
             "input": [text if text.strip() else " " for text in texts],
         }
         headers = {"Authorization": f"Bearer {self.settings.openai_api_key}"}
-        response = httpx.post(
+        response = get_sync_http_client().post(
             f"{self.settings.openai_base_url}/embeddings",
             headers=headers,
             json=payload,

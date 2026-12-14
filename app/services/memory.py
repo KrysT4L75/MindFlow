@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
+import time
 from datetime import datetime
 from importlib import import_module
-from typing import Protocol
+from typing import Any, Protocol
 
 from app.core.config import Settings
 from app.models.entities import ChatMessage
@@ -14,6 +16,11 @@ from app.services.privacy import PrivacySanitizer
 
 
 logger = logging.getLogger(__name__)
+
+_REDIS_CACHE_LOCK = threading.Lock()
+_REDIS_CLIENTS: dict[tuple[str, float], Any] = {}
+_REDIS_UNAVAILABLE_UNTIL: dict[tuple[str, float], float] = {}
+_REDIS_RETRY_COOLDOWN_SECONDS = 15.0
 
 
 class MemoryCompactionSettings(Protocol):
@@ -34,6 +41,7 @@ class RedisShortTermMemoryStore:
         try:
             return self._read(session_public_id, self.settings.redis_memory_max_messages)
         except Exception as exc:
+            self._mark_unavailable()
             logger.warning("Redis memory read unavailable: %s", exc)
             return []
 
@@ -50,6 +58,7 @@ class RedisShortTermMemoryStore:
             self.client.ltrim(key, -self.settings.redis_memory_max_messages, -1)
             self.client.expire(key, self.settings.redis_memory_ttl_seconds)
         except Exception as exc:
+            self._mark_unavailable()
             logger.warning("Redis memory append unavailable: %s", exc)
 
     def replace(self, session_public_id: str, messages: list[AiMessage]) -> None:
@@ -65,6 +74,7 @@ class RedisShortTermMemoryStore:
         try:
             pipe.execute()
         except Exception as exc:
+            self._mark_unavailable()
             logger.warning("Redis memory replace unavailable: %s", exc)
 
     def _read(self, session_public_id: str, limit: int) -> list[AiMessage]:
@@ -81,7 +91,25 @@ class RedisShortTermMemoryStore:
                 messages.append(AiMessage(role=role, content=self.privacy.sanitize(content)))
         return messages
 
+    def _mark_unavailable(self) -> None:
+        cache_key = (self.settings.redis_url, float(self.settings.redis_socket_timeout_seconds))
+        with _REDIS_CACHE_LOCK:
+            if _REDIS_CLIENTS.get(cache_key) is self.client:
+                _REDIS_CLIENTS.pop(cache_key, None)
+                _REDIS_UNAVAILABLE_UNTIL[cache_key] = time.monotonic() + _REDIS_RETRY_COOLDOWN_SECONDS
+            self.client = None
+
     def _connect(self):
+        cache_key = (self.settings.redis_url, float(self.settings.redis_socket_timeout_seconds))
+        now = time.monotonic()
+        with _REDIS_CACHE_LOCK:
+            cached = _REDIS_CLIENTS.get(cache_key)
+            if cached is not None:
+                return cached
+            retry_until = _REDIS_UNAVAILABLE_UNTIL.get(cache_key, 0.0)
+            if now < retry_until:
+                return None
+
         try:
             redis_module = import_module("redis")
         except ModuleNotFoundError as exc:
@@ -96,7 +124,12 @@ class RedisShortTermMemoryStore:
             client.ping()
         except Exception as exc:
             logger.warning("Redis memory disabled: %s", exc)
+            with _REDIS_CACHE_LOCK:
+                _REDIS_UNAVAILABLE_UNTIL[cache_key] = time.monotonic() + _REDIS_RETRY_COOLDOWN_SECONDS
             return None
+        with _REDIS_CACHE_LOCK:
+            _REDIS_CLIENTS[cache_key] = client
+            _REDIS_UNAVAILABLE_UNTIL.pop(cache_key, None)
         return client
 
     def _message_from_row(self, row: ChatMessage) -> AiMessage:

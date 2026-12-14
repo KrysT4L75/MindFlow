@@ -303,8 +303,7 @@ def run_agent_routing_harness(context: HarnessContext) -> dict:
                 "id": "normal-companion",
                 "message": "帮我解释一下 Python list comprehension。",
                 "intent": IntentType.CHAT.value,
-                "must_steps": ["UnderstandingAgent", "SafetyAgent", "ResponseAgent", "CoordinatorAgent"],
-                "must_not_steps": ["ContextAgent"],
+                "must_steps": ["UnderstandingAgent", "SafetyAgent", "ContextAgent", "ResponseAgent", "CoordinatorAgent"],
             },
             {
                 "id": "consult-counselor",
@@ -335,8 +334,11 @@ def run_agent_routing_harness(context: HarnessContext) -> dict:
                 expect(result.risk_level == case["risk"], f"{case['id']} expected risk {case['risk']}, got {result.risk_level}")
             for agent in case["must_steps"]:
                 expect(agent in step_agents, f"{case['id']} did not run {agent}")
-            for agent in case.get("must_not_steps", []):
-                expect(agent not in step_agents, f"{case['id']} should not run {agent}")
+            mode = "lightweight" if case["intent"] == IntentType.CHAT.value else "full"
+            expect(
+                any(step.agent == "ContextAgent" and f"mode={mode}" in step.observation for step in result.agent_steps),
+                f"{case['id']} expected {mode} context",
+            )
             if case["intent"] != IntentType.CHAT.value:
                 expect(len(result.retrieved_knowledge) > 0, f"{case['id']} retrieved no knowledge")
             else:
@@ -444,6 +446,9 @@ def run_rag_harness(context: HarnessContext) -> dict:
         hits = [item for item in results if item["hit"]]
         metrics = {
             "totalCases": len(results),
+            "databaseChunks": service.count(),
+            "reranker": service.reranker.status(),
+            "rerankUsage": dict(service.reranker.usage),
             "topK": context.settings.knowledge_top_k,
             "recallAtK": sum(item["recallAtK"] for item in results) / total,
             "precisionAtK": sum(item["precisionAtK"] for item in results) / total,

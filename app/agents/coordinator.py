@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 from collections import defaultdict
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 
 from app.agents.autonomous import CoordinatorAgent
 from app.agents.events import (
@@ -15,6 +16,9 @@ from app.agents.events import (
 from app.agents.registry import AgentCapability, AgentRegistry
 from app.core.config import Settings
 from app.core.enums import IntentType, RiskLevel
+
+
+_ROUND_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mindbridge-agent-round")
 
 
 class EventDrivenCoordinator:
@@ -32,6 +36,7 @@ class EventDrivenCoordinator:
         self.max_claims_per_round = int(getattr(settings, "agent_max_claims_per_round", 4))
         self.max_claims_per_agent = int(getattr(settings, "agent_max_claims_per_agent", 3))
         self.final_min_confidence = float(getattr(settings, "agent_final_acceptance_min_confidence", 0.6))
+        self.parallel_round_execution = bool(getattr(settings, "agent_parallel_round_execution", True))
 
     def run(self, board: CollaborationBlackboard) -> CollaborationBlackboard:
         board = self._ensure_root_task(board)
@@ -55,9 +60,11 @@ class EventDrivenCoordinator:
                 candidates = self._claim_candidates(board, claim_counts)
                 if not candidates:
                     break
+            claimed_batch = []
             for task, candidate in candidates:
                 current_task = board.tasks.get(task.id, task)
-                board = board.update_task(current_task.claim(candidate.agent.profile.name)).append_event(
+                claimed_task = current_task.claim(candidate.agent.profile.name)
+                board = board.update_task(claimed_task).append_event(
                     AgentEvent(
                         type=AgentEventType.TASK_CLAIMED,
                         actor=candidate.agent.profile.name,
@@ -66,8 +73,10 @@ class EventDrivenCoordinator:
                         metadata={"confidence": candidate.decision.confidence},
                     )
                 )
-                result = candidate.agent.act(current_task, board)
-                board = board.apply_turn_result(current_task, candidate.agent.profile.name, result)
+                claimed_batch.append((claimed_task, candidate))
+            results = self._execute_batch(claimed_batch, board)
+            for (claimed_task, candidate), result in zip(claimed_batch, results):
+                board = board.apply_turn_result(claimed_task, candidate.agent.profile.name, result)
                 claim_counts[candidate.agent.profile.name] += 1
             board = self._derive_missing_work(board)
             board = self._try_accept_final(board)
@@ -80,6 +89,32 @@ class EventDrivenCoordinator:
                 message="event-driven agent budget exhausted before final acceptance",
             )
         )
+
+    def _execute_batch(self, claimed_batch, board: CollaborationBlackboard):
+        if len(claimed_batch) <= 1 or not self.parallel_round_execution:
+            return [candidate.agent.act(claimed_task, board) for claimed_task, candidate in claimed_batch]
+
+        # Run DB-free agents concurrently in worker threads while keeping DB-bound agents (e.g. ContextAgent)
+        # on the main thread so SQLAlchemy Session stays strictly single-threaded.
+        results: list = [None] * len(claimed_batch)
+        futures: list[tuple[int, Future]] = []
+        main_thread_items: list[tuple[int, object, object]] = []
+        for idx, (claimed_task, candidate) in enumerate(claimed_batch):
+            if getattr(candidate.agent, "thread_safe_act", False):
+                futures.append((idx, _ROUND_EXECUTOR.submit(candidate.agent.act, claimed_task, board)))
+            else:
+                main_thread_items.append((idx, claimed_task, candidate))
+
+        try:
+            for idx, claimed_task, candidate in main_thread_items:
+                results[idx] = candidate.agent.act(claimed_task, board)
+            for idx, future in futures:
+                results[idx] = future.result()
+        finally:
+            # A failed round must not leave private-memory writes racing the next turn.
+            wait([future for _, future in futures])
+
+        return results
 
     def _ensure_root_task(self, board: CollaborationBlackboard) -> CollaborationBlackboard:
         if board.tasks:

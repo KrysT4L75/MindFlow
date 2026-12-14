@@ -3,11 +3,13 @@ from __future__ import annotations
 import smtplib
 import ssl
 import threading
-from datetime import datetime
+from datetime import date, datetime, time, timedelta, timezone
+from io import BytesIO
 from email.message import EmailMessage
 from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
@@ -19,36 +21,125 @@ from app.services.skills import MindBridgeSkillLibrary
 EXCEL_WRITE_LOCK = threading.Lock()
 
 
+def _append_ledger_row(sheet, values: list) -> None:
+    # Treat user-supplied names and summaries as literal text, including leading "=".
+    sheet.append([ILLEGAL_CHARACTERS_RE.sub("", val) if isinstance(val, str) else val for val in values])
+    for index, val in enumerate(values, 1):
+        if isinstance(val, str):
+            sheet.cell(sheet.max_row, index).data_type = "s"
+
+
+def _utc_bound(value: date | datetime) -> datetime:
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value
+    return datetime.combine(value, time.min)
+
+
 class ToolOrchestrationService:
     def __init__(self, db: Session, settings: Settings):
         self.db = db
         self.settings = settings
 
     def write_excel(self, report: PsychologicalReport) -> ExcelRecord:
+        # Serialize writers for one report in MySQL. A locking read sees the latest
+        # committed record even if this transaction already has a consistent snapshot.
+        self.db.query(PsychologicalReport.id).filter(PsychologicalReport.id == report.id).with_for_update().one()
         existing = (
             self.db.query(ExcelRecord)
             .filter(ExcelRecord.report_id == report.id, ExcelRecord.status == ToolStatus.SUCCESS.value)
+            .with_for_update()
             .first()
         )
         if existing is not None:
+            self.db.commit()
             return existing
-        path = Path(self.settings.excel_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with EXCEL_WRITE_LOCK:
-            if path.exists():
-                workbook = load_workbook(path)
-                sheet = workbook.active
-            else:
-                workbook = Workbook()
-                sheet = workbook.active
-                sheet.title = "MindBridge Risk Ledger"
-                sheet.append(["reportId", "riskLevel", "emotion", "confidence", "summary", "createdAt"])
-            sheet.append([report.id, report.risk_level, report.emotion, report.confidence, report.summary, report.created_at.isoformat()])
-            workbook.save(path)
-        record = ExcelRecord(report_id=report.id, file_path=str(path), status=ToolStatus.SUCCESS.value, message="Excel 台账已写入")
+        mode = str(getattr(self.settings, "excel_ledger_mode", "database") or "database").strip().lower()
+        if mode == "file":
+            path = Path(self.settings.excel_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with EXCEL_WRITE_LOCK:
+                if path.exists():
+                    workbook = load_workbook(path)
+                    sheet = workbook.active
+                else:
+                    workbook = Workbook()
+                    sheet = workbook.active
+                    sheet.title = "MindBridge Risk Ledger"
+                    sheet.append(["reportId", "riskLevel", "emotion", "confidence", "summary", "createdAt"])
+                _append_ledger_row(sheet, [report.id, report.risk_level, report.emotion, report.confidence, report.summary, report.created_at.isoformat()])
+                workbook.save(path)
+            record = ExcelRecord(report_id=report.id, file_path=str(path), status=ToolStatus.SUCCESS.value, message="Excel 台账已写入")
+        else:
+            record = ExcelRecord(
+                report_id=report.id,
+                file_path="/api/admin/reports/export.xlsx",
+                status=ToolStatus.SUCCESS.value,
+                message="台账已登记至数据库主记录（支持按需流式导出 Excel）",
+            )
         self.db.add(record)
         self.db.commit()
         return record
+
+    def export_reports_xlsx(
+        self,
+        risk_level: str | None = None,
+        start_date: date | datetime | None = None,
+        end_date: date | datetime | None = None,
+    ) -> BytesIO:
+        query = (
+            self.db.query(PsychologicalReport, RiskCase, UserAccount.username, UserAccount.display_name)
+            .select_from(PsychologicalReport)
+            .outerjoin(RiskCase, RiskCase.report_id == PsychologicalReport.id)
+            .outerjoin(UserAccount, UserAccount.id == PsychologicalReport.user_id)
+            .order_by(PsychologicalReport.created_at.desc(), PsychologicalReport.id.desc())
+        )
+        if risk_level:
+            query = query.filter(PsychologicalReport.risk_level == risk_level.strip().upper())
+        if start_date is not None:
+            query = query.filter(PsychologicalReport.created_at >= _utc_bound(start_date))
+        if isinstance(end_date, datetime):
+            query = query.filter(PsychologicalReport.created_at <= _utc_bound(end_date))
+        elif end_date is not None and end_date < date.max:
+            query = query.filter(PsychologicalReport.created_at < _utc_bound(end_date) + timedelta(days=1))
+
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "MindBridge Risk Ledger"
+        sheet.append([
+            "reportId",
+            "username",
+            "displayName",
+            "intent",
+            "riskLevel",
+            "emotion",
+            "emotionScore",
+            "confidence",
+            "caseId",
+            "caseStatus",
+            "caseOwner",
+            "summary",
+            "createdAt",
+        ])
+        for report, case, username, display_name in query.yield_per(500):
+            _append_ledger_row(sheet, [
+                report.id,
+                username or "",
+                display_name or "",
+                report.intent,
+                report.risk_level,
+                report.emotion,
+                report.emotion_score,
+                report.confidence,
+                case.id if case else "",
+                case.status if case else "",
+                case.owner if case else "",
+                report.summary,
+                report.created_at.isoformat() if report.created_at else "",
+            ])
+        buffer = BytesIO()
+        workbook.save(buffer)
+        buffer.seek(0)
+        return buffer
 
     def create_case(self, report: PsychologicalReport) -> RiskCase:
         existing = self.db.query(RiskCase).filter(RiskCase.report_id == report.id).first()

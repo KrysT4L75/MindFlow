@@ -10,6 +10,8 @@ class Settings(BaseSettings):
     agent_max_claims_per_round: int = 4
     agent_max_claims_per_agent: int = 3
     agent_final_acceptance_min_confidence: float = 0.6
+    agent_parallel_round_execution: bool = True
+    context_llm_summary_min_messages: int = 4
     agent_model_default_provider: str = ""
     agent_model_default_model: str = ""
     agent_model_coordinator_provider: str = ""
@@ -48,6 +50,13 @@ class Settings(BaseSettings):
     knowledge_hybrid_vector_weight: float = 0.65
     knowledge_hybrid_bm25_weight: float = 0.35
     knowledge_rerank_enabled: bool = True
+    reranker_provider: str = "heuristic"
+    reranker_base_url: str = "https://api.siliconflow.cn/v1/rerank"
+    reranker_api_key: str = ""
+    reranker_model: str = "BAAI/bge-reranker-v2-m3"
+    reranker_top_n: int = 8
+    reranker_timeout_seconds: float = 1.5
+    reranker_skip_margin: float = 0.25
     knowledge_vector_enabled: bool = True
     knowledge_vector_required: bool = False
     chroma_persist_dir: str = "data/chroma"
@@ -63,6 +72,7 @@ class Settings(BaseSettings):
     answer_eval_output: str = "target/answer-quality-eval-report.json"
     agent_eval_output: str = "target/multi-agent-comparison-report.json"
     excel_path: str = "data/mindbridge-risk-ledger.xlsx"
+    excel_ledger_mode: str = "database"
     redis_url: str = "redis://127.0.0.1:6379/0"
     redis_memory_ttl_seconds: int = 86400
     redis_memory_max_messages: int = 40
@@ -89,6 +99,7 @@ class Settings(BaseSettings):
     tool_queue_enabled: bool = True
     tool_queue_poll_interval_seconds: float = 1.0
     tool_queue_batch_size: int = 10
+    tool_queue_stale_seconds: float = 900.0
     tool_queue_max_attempts: int = 3
     tool_queue_retry_delay_seconds: float = 15.0
     tool_queue_excel_workers: int = 1

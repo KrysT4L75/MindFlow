@@ -101,7 +101,6 @@ class ToolQueueWorker:
     def start(self) -> None:
         if not self.settings.tool_queue_enabled or self.dispatcher is not None:
             return
-        self._recover_running_jobs()
         self.dispatcher = threading.Thread(target=self._loop, name="mindbridge-tool-dispatcher", daemon=True)
         self.dispatcher.start()
 
@@ -113,8 +112,12 @@ class ToolQueueWorker:
         self.email_executor.shutdown(wait=False, cancel_futures=True)
 
     def _loop(self) -> None:
+        next_recovery = 0.0
         while not self.stop_event.is_set():
             try:
+                if time.monotonic() >= next_recovery:
+                    self._recover_running_jobs()
+                    next_recovery = time.monotonic() + 60
                 self._dispatch_once()
             except Exception:
                 logger.exception("Tool queue dispatch failed")
@@ -132,10 +135,22 @@ class ToolQueueWorker:
                 .all()
             )
             for job in jobs:
-                job.status = ToolJobStatus.RUNNING.value
-                job.updated_at = datetime.utcnow()
-                db.add(job)
+                # Optimistic lock claim so multiple instances cannot execute the same PENDING job twice.
+                claimed = (
+                    db.query(ToolJob)
+                    .filter(
+                        ToolJob.id == job.id,
+                        ToolJob.status == ToolJobStatus.PENDING.value,
+                        ToolJob.run_after <= now,
+                    )
+                    .update(
+                        {"status": ToolJobStatus.RUNNING.value, "updated_at": datetime.utcnow()},
+                        synchronize_session=False,
+                    )
+                )
                 db.commit()
+                if claimed != 1:
+                    continue
                 executor = self._executor_for(job)
                 executor.submit(self._run_job, job.id)
         finally:
@@ -264,13 +279,20 @@ class ToolQueueWorker:
     def _recover_running_jobs(self) -> None:
         db = SessionLocal()
         try:
-            rows = db.query(ToolJob).filter(ToolJob.status == ToolJobStatus.RUNNING.value).all()
-            for job in rows:
-                job.status = ToolJobStatus.PENDING.value
-                job.last_error = "服务重启后恢复未完成任务"
-                job.run_after = datetime.utcnow()
-                job.updated_at = datetime.utcnow()
-                db.add(job)
+            # Starting another instance is not evidence that a live worker crashed.
+            now = datetime.utcnow()
+            cutoff = now - timedelta(seconds=max(60.0, self.settings.tool_queue_stale_seconds))
+            db.query(ToolJob).filter(
+                ToolJob.status == ToolJobStatus.RUNNING.value, ToolJob.updated_at < cutoff,
+            ).update(
+                {
+                    "status": ToolJobStatus.PENDING.value,
+                    "last_error": "恢复超时未完成任务",
+                    "run_after": now,
+                    "updated_at": now,
+                },
+                synchronize_session=False,
+            )
             db.commit()
         finally:
             db.close()

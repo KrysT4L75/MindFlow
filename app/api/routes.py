@@ -1,6 +1,7 @@
+from datetime import date, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -16,6 +17,7 @@ from app.services.knowledge import KnowledgeService
 from app.services.model_assets import finetuned_model_status
 from app.services.report import ReportService
 from app.services.skills import MindBridgeSkillLibrary
+from app.services.tools import ToolOrchestrationService
 
 router = APIRouter()
 
@@ -121,6 +123,35 @@ def my_reports(user: Annotated[UserAccount, Depends(current_user)], db: Annotate
 @router.get("/api/admin/reports")
 def admin_reports(_: Annotated[UserAccount, Depends(require_admin)], db: Annotated[Session, Depends(get_db)]):
     return ReportService(db).latest_reports()
+
+
+@router.get("/api/admin/reports/export.xlsx")
+def export_admin_reports_xlsx(
+    _: Annotated[UserAccount, Depends(require_admin)],
+    db: Annotated[Session, Depends(get_db)],
+    risk_level: Annotated[str | None, Query()] = None,
+    start_date: Annotated[date | datetime | None, Query()] = None,
+    end_date: Annotated[date | datetime | None, Query()] = None,
+):
+    content = ToolOrchestrationService(db, get_settings()).export_reports_xlsx(
+        risk_level=risk_level,
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+    def read_blocks():
+        with content:
+            while block := content.read(64 * 1024):
+                yield block
+
+    return StreamingResponse(
+        read_blocks(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": 'attachment; filename="mindbridge-risk-ledger.xlsx"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.get("/api/admin/excel-records")
