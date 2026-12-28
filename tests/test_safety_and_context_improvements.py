@@ -178,6 +178,17 @@ class TieredContextAndChatSafetyIntegrationTests(unittest.TestCase):
         runtime.knowledge.retrieve = Mock(return_value=[])
         return runtime
 
+    def _seed_history(self, history):
+        session = ChatSession(user_id=self.student.id, public_id="memory-test", title="History")
+        self.db.add(session)
+        self.db.flush()
+        self.db.add_all([
+            ChatMessage(user_id=self.student.id, session_id=session.id, role=m.role.upper(), content=m.content)
+            for m in history
+        ])
+        self.db.commit()
+        return session
+
     def test_long_chat_uses_same_older_prefix_on_database_refill_and_cache_hit(self):
         history = [
             AiMessage(role="user" if i % 2 else "assistant", content=f"[第{i}条]")
@@ -192,7 +203,7 @@ class TieredContextAndChatSafetyIntegrationTests(unittest.TestCase):
         self.db.query(ChatMessage).update({ChatMessage.created_at: datetime(2025, 1, 1)})
         self.db.commit()
         client = Mock()
-        client.complete.return_value = '{"memoryBrief":"之前选好了排序算法。","knowledgeQuery":"多余字段"}'
+        client.complete.return_value = '{"segmentBrief":"之前选好了排序算法。","memoryBrief":"临时笔记","knowledgeQuery":"多余字段"}'
         runtime = self._runtime_with_context_client(client, redis_memory_max_messages=20)
         runtime.memory.load_recent = Mock(return_value=[])
         runtime.memory.replace = Mock()
@@ -203,22 +214,33 @@ class TieredContextAndChatSafetyIntegrationTests(unittest.TestCase):
         warm = runtime.run(self.student, self.session, question, question)
 
         self.assertEqual(client.complete.call_count, 2)
-        for call in client.complete.call_args_list:
+        for i, call in enumerate(client.complete.call_args_list):
             system, request = call.args[0]
             self.assertNotIn("knowledgeQuery", system.content)
-            self.assertEqual(json.loads(request.content), {"olderHistory": [m.model_dump() for m in history[:12]]})
+            data = json.loads(request.content)
+            self.assertEqual(data["olderHistory"], [m.model_dump() for m in history[10:12]])
+            if i == 0:
+                self.assertEqual(len(data["segmentHistory"]), 12)
+                self.assertIn("冒泡排序", data["segmentHistory"][0]["content"])
+                self.assertNotIn("13800138000", request.content)
+                self.assertEqual(data["segmentHistory"][2:], [m.model_dump() for m in history[:10]])
+            else:
+                self.assertNotIn("segmentHistory", data)
         runtime.knowledge.retrieve.assert_not_called()
         self.assertEqual(cold.response_messages, warm.response_messages)
         self.assertEqual(warm.response_messages[-9:-1], history[12:])
         self.assertEqual(warm.response_messages[-1], AiMessage(role="user", content=question))
-        self.assertEqual(warm.memory_brief, "之前选好了排序算法。")
+        self.assertIn("之前选好了排序算法。", warm.memory_brief)
+        self.assertIn("临时笔记", warm.memory_brief)
         self.assertEqual(sum(m.content.count(warm.memory_brief) for m in warm.response_messages), 1)
         context = next(a.payload for a in warm.collaboration_artifacts if a.kind == "context")
-        self.assertEqual((context["olderMessageCount"], context["recentMessageCount"]), (12, 8))
+        self.assertEqual((context["olderMessageCount"], context["recentMessageCount"]), (14, 8))
+        self.assertEqual((context["segmentCount"], context["tailMessageCount"]), (1, 2))
         self.assertEqual(context["knowledgeQuery"], "")
 
     def test_partial_output_and_timeout_fall_back_independently_without_a_second_call(self):
         history = [AiMessage(role="user", content=f"[消息{i}]") for i in range(1, 21)]
+        session = self._seed_history(history)
         question = "本轮的考试焦虑怎么办"
         cases = [
             (TimeoutError(), "rules", "input"),
@@ -234,7 +256,8 @@ class TieredContextAndChatSafetyIntegrationTests(unittest.TestCase):
                 client.complete.side_effect = [response]
                 runtime = self._runtime_with_context_client(client)
                 runtime.memory.load_recent = Mock(return_value=history)
-                result = runtime.run(self.student, self.session, question, question)
+                self.db.rollback()  # Each subtest starts before the first completed summary.
+                result = runtime.run(self.student, session, question, question)
                 client.complete.assert_called_once()
                 context = next(a.payload for a in result.collaboration_artifacts if a.kind == "context")
                 self.assertEqual((context["summarySource"], context["querySource"]), (summary_source, query_source))
@@ -259,9 +282,10 @@ class TieredContextAndChatSafetyIntegrationTests(unittest.TestCase):
         })
         runtime = self._runtime_with_context_client(client, memory_summary_max_chars=36)
         history = [AiMessage(role="user", content="请联系 13800138000")] * 9
+        session = self._seed_history(history)
         runtime.memory.load_recent = Mock(return_value=history)
         question = "我最近很焦虑"
-        result = runtime.run(self.student, self.session, question, question)
+        result = runtime.run(self.student, session, question, question)
         request = client.complete.call_args.args[0][-1].content
         self.assertNotIn("13800138000", request)
         self.assertIn("[已脱敏]", request)

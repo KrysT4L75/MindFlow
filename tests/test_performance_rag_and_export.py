@@ -34,7 +34,7 @@ from app.core.config import Settings
 from app.core.database import Base, get_db
 from app.core.enums import EmotionLabel, IntentType, RiskLevel, ToolJobKind, ToolJobStatus, ToolStatus
 from app.core.security import hash_password
-from app.models.entities import ChatSession, KnowledgeChunk, PsychologicalReport, ToolJob, UserAccount
+from app.models.entities import ChatMessage, ChatSession, KnowledgeChunk, PsychologicalReport, ToolJob, UserAccount
 from app.schemas.dtos import AiMessage
 from app.services.ai import AiClient
 from app.services.memory import RedisShortTermMemoryStore
@@ -137,6 +137,11 @@ class ParallelCoordinatorAndContextMergeTests(unittest.TestCase):
                 AiMessage(role="user", content="最近考试压力大"),
                 AiMessage(role="assistant", content="我听到你压力很大"),
             ]
+            db.add_all([
+                ChatMessage(user_id=user.id, session_id=session.id, role=m.role.upper(), content=m.content)
+                for m in short_history
+            ])
+            db.commit()
             settings = _settings()
             services = AgentRuntimeServices(
                 db=db,
@@ -167,9 +172,14 @@ class ParallelCoordinatorAndContextMergeTests(unittest.TestCase):
 
             long_ai = Mock()
             long_ai.complete.return_value = json.dumps({"memoryBrief": "持续备考压力与连续失眠。", "knowledgeQuery": "考试焦虑 失眠 应对"})
-            long_history = [
-                AiMessage(role="user" if i % 2 else "assistant", content=f"历史消息[{i}]") for i in range(1, 21)
+            long_history = short_history + [
+                AiMessage(role="user" if i % 2 else "assistant", content=f"历史消息[{i}]") for i in range(3, 21)
             ]
+            db.add_all([
+                ChatMessage(user_id=user.id, session_id=session.id, role=m.role.upper(), content=m.content)
+                for m in long_history[2:]
+            ])
+            db.commit()
             services.model_registry = SimpleNamespace(client_for=lambda name: long_ai)
             services.memory = SimpleNamespace(load_recent=lambda sid: long_history)
             services.knowledge = Mock()
@@ -202,7 +212,8 @@ class ParallelCoordinatorAndContextMergeTests(unittest.TestCase):
             engine.dispose()
 
     def test_context_boundary_mock_contract_and_malformed_output(self):
-        ai = AiClient(_settings())
+        # Exercise the cache-only compatibility path with no database service.
+        ai = AiClient(_settings(memory_segments_enabled=False))
         services = SimpleNamespace(
             settings=ai.settings, model_registry=SimpleNamespace(client_for=lambda _: ai),
             private_memory=Mock(), knowledge=SimpleNamespace(retrieve=lambda q, k: []), memory=Mock(),

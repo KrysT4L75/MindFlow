@@ -1,6 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -79,6 +80,14 @@ class Settings(BaseSettings):
     memory_compaction_enabled: bool = True
     memory_compaction_recent_messages: int = 8
     memory_summary_max_chars: int = 500
+    memory_segments_enabled: bool = True
+    memory_segment_size: int = Field(default=12, ge=1)
+    memory_recall_top_k: int = Field(default=4, ge=1)
+    memory_recall_recent_segments: int = Field(default=2, ge=0)
+    memory_chroma_persist_dir: str = "data/chroma-memory"
+    memory_embedding_provider: str = "onnx"
+    memory_embedding_model: str = ""
+    memory_onnx_dir: str = "data/memory-model"
     lightweight_chat_history_messages: int | None = None
     output_guard_enabled: bool = True
     output_guard_llm_review_enabled: bool = True

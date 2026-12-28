@@ -109,24 +109,43 @@ REDIS_MEMORY_MAX_MESSAGES=40
 MEMORY_COMPACTION_ENABLED=true
 MEMORY_COMPACTION_RECENT_MESSAGES=8
 MEMORY_SUMMARY_MAX_CHARS=500
+MEMORY_SEGMENTS_ENABLED=true
+MEMORY_SEGMENT_SIZE=12
+MEMORY_RECALL_TOP_K=4
+MEMORY_RECALL_RECENT_SEGMENTS=2
 ```
 
 完整聊天记录写入 MySQL 的 `chat_sessions`、`chat_messages` 等表。Redis 只保存每个会话最近 `REDIS_MEMORY_MAX_MESSAGES` 条短期上下文，并通过 `REDIS_MEMORY_TTL_SECONDS` 自动过期。
 
 ### 会话历史与摘要
 
-从 v0.1.1 起，ContextAgent 按单条消息分段。用户和助手各发一次算两条，本轮提问单独追加。Redis 未命中时，按创建时间和消息 ID 从 MySQL 取同一范围的历史并回填。压缩只作用于本轮 Prompt，存储中的原始消息保持不变。
+ContextAgent 保留最近 8 条脱敏原文。本轮问题单独追加，用户和助手各发一次算两条。更早的消息按时间和消息 ID 排序，每 12 条生成一个独立摘要，写入 MySQL 的 `chat_memory_segments` 表。应用启动时自动建表。每段记录原文起止 ID 和摘要来源，已完成的语义摘要直接复用。
 
-以 20 条历史为例，最终 Prompt 包含系统指引、按需取回的知识和 Skill、**第 1～12 条的一份摘要**、**第 13～20 条的脱敏原文**，最后是当前问题。若取回 40 条，则压缩前 32 条，保留最近 8 条。保留条数由 `MEMORY_COMPACTION_RECENT_MESSAGES` 决定，普通聊天如需单独设置可用 `LIGHTWEIGHT_CHAT_HISTORY_MESSAGES`。旧版的 `CONTEXT_LLM_SUMMARY_MIN_MESSAGES` 不再生效。
+| 历史消息数 | 完整段 | 临时摘要的原文 | 保留原文 |
+| --- | --- | --- | --- |
+| 8 | 无 | 无 | 第 1 到 8 条 |
+| 20 | 第 1 段 | 无 | 第 13 到 20 条 |
+| 22 | 第 1 段 | 第 13 到 14 条 | 第 15 到 22 条 |
+| 32 | 第 1、2 段 | 无 | 第 25 到 32 条 |
+| 82 | 共 6 段，选取 4 段 | 第 73 到 74 条 | 第 75 到 82 条 |
 
-| 默认设置下的历史长度 | 普通低风险聊天 | 需要 RAG 的完整路径 |
-| --- | --- | --- |
-| 0～8 条 | 直接保留历史，ContextAgent 不调用模型 | 只改写检索词 |
-| 超过 8 条 | 只压缩较早历史，跳过检索 | 一次调用同时生成摘要和检索词 |
+完整段不超过 4 个时全部取回。超过 4 个时保留最近 2 段，再用当前问题从更早的段中检索最相关的 2 段。Chroma 不可用或命中不足时，按时间从近到远补齐。入选的段按原文顺序排列。剩余未满 12 条的部分单独生成临时摘要，不占完整段名额。Redis 只缓存原文，调整缓存上限不改变分段边界。
 
-完整路径把 `olderHistory`、`recentHistory` 和 `currentInput` 分区传给模型。只有 `olderHistory` 用于生成 `memoryBrief`。生成 `knowledgeQuery` 时可以参考上下文，补全当前问题的指代。摘要为空或格式错误时，只对同一段较早历史做规则摘录。检索词无效时，改用脱敏后的当前问题。两项分别校验，超时或整个结果无法解析时同时降级，无需第二次调用。
+普通聊天和心理支持都能召回本会话的摘要。只有完整路径检索校园知识库和加载 Skill。ContextAgent 每轮最多调用一次对话模型，按需生成分段摘要、临时摘要和知识库检索词。每个字段单独校验。摘要失败时按对应原文摘录，检索词失败时使用脱敏后的当前问题。
 
-排查时可在运行记录的 `context` 中查看 `olderMessageCount`、`recentMessageCount`、`summarySource` 和 `querySource`。`memoryBrief` 用于记录已选摘要，ResponseAgent 只从 `modelHistory` 读取一次。设置 `MEMORY_COMPACTION_ENABLED=false` 可关闭摘要，普通聊天保留近期原文，完整路径沿用 `CHAT_HISTORY_LIMIT` 的原文长度上限。
+旧会话首次使用时，优先为最近一个缺失段生成语义摘要，其余缺失段先按规则摘录。后续没有新段需要生成时，每轮选一个规则段，从原文重新生成并原位更新。每段长度由 `MEMORY_SUMMARY_MAX_CHARS` 限制。运行记录的 `context.recalledSegments` 包含选中段的原文范围、摘要来源和召回原因。设置 `MEMORY_SEGMENTS_ENABLED=false` 可退回缓存窗口内的摘要模式，设置 `MEMORY_COMPACTION_ENABLED=false` 可关闭摘要。
+
+### 安装会话记忆向量模型
+
+安装 Python 依赖后运行一次下面的命令，下载并校验 [BGE 中文小模型](https://huggingface.co/Xenova/bge-small-zh-v1.5) 的量化 ONNX 文件和分词器。模型保存在 `data/memory-model`，Docker Compose 使用同一个挂载目录。
+
+```bash
+python -m app.services.local_memory_embeddings --install
+```
+
+默认在本机生成向量。Chroma 在 `data/chroma-memory` 单独保存向量和标识信息，检索只允许本用户、本会话中仍有效的候选段。摘要正文由数据库提供。新索引按需生成，旧向量即使仍留在磁盘上，也不能绕过候选范围。升级旧版 Chroma 前建议备份已有知识库索引。
+
+模型未安装或 `KNOWLEDGE_VECTOR_ENABLED=false` 时，使用时间召回。可将 `MEMORY_EMBEDDING_PROVIDER` 从 `onnx` 改为 `ollama` 或 `openai`，并用 `MEMORY_EMBEDDING_MODEL` 指定模型。使用远程服务会向配置的端点发送脱敏后的问题和待索引的个人摘要。
 
 ## Docker Compose 一键启动
 
@@ -431,7 +450,7 @@ python -m unittest discover -s tests
 
 ## Engineering Harness
 
-项目提供工程 Harness，使用模拟对话模型、临时 SQLite、内存短期记忆和日志邮件，并关闭向量检索。重排会读取环境配置。完全离线验收时将 RERANKER_PROVIDER 设为 heuristic。如果本机通过 SOCKS 代理连接，在当前 Python 环境补装 socksio。
+项目提供工程 Harness，使用模拟对话模型、临时 SQLite、内存短期记忆和日志邮件，并关闭向量检索。重排会读取环境配置。完全离线验收时将 RERANKER_PROVIDER 设为 heuristic。
 
 - Risk Safety Harness：高风险识别、报告生成、后台元数据不外显、工具队列入队。
 - Agent Routing Harness：通过 `MindBridgeAgentHarness` 验证 CHAT / CONSULT / RISK 路由和多 Agent 步骤。

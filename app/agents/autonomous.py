@@ -24,7 +24,9 @@ from app.schemas.dtos import AiMessage
 from app.services.agent_models import AgentModelRegistry
 from app.services.ai import AiClient, PromptTemplates, has_consult_signal, has_high_risk_signal
 from app.services.assessment import PsychologicalAssessmentService
-from app.services.memory import HistoryWindow, compact_history_for_prompt, split_history_for_prompt
+from app.services.memory import HistoryWindow, compact_history_for_prompt, recent_message_count, split_history_for_prompt
+from app.services.memory_recall import assemble_segmented_memory
+from app.services.memory_segments import MemorySegmentStore
 from app.services.privacy import PrivacySanitizer
 
 if TYPE_CHECKING:
@@ -361,10 +363,8 @@ class ContextAgent(BaseAutonomousAgent):
         is_lightweight = intent == IntentType.CHAT and risk == RiskLevel.LOW
         context_mode = "lightweight" if is_lightweight else "full"
         settings = self.services.settings
-        window = split_history_for_prompt(self._load_history(board), settings, lightweight=is_lightweight)
         model_input = PrivacySanitizer().sanitize(board.model_input)
-        summary, rewritten_query = self._prepare_memory_and_query(window, model_input, needs_query=not is_lightweight)
-        compacted, memory_brief = compact_history_for_prompt(window, settings, semantic_brief=summary)
+        compacted, memory_brief, rewritten_query, details = self._conversation_memory(board, model_input, is_lightweight)
         model_history = [*compacted, AiMessage(role="user", content=model_input)]
 
         retrieved: list["SearchResult"] = []
@@ -378,9 +378,7 @@ class ContextAgent(BaseAutonomousAgent):
         payload = {
             "contextMode": context_mode,
             "memoryBrief": memory_brief,
-            "summarySource": "llm" if summary else "rules" if window.older else "none",
-            "olderMessageCount": len(window.older),
-            "recentMessageCount": len(window.recent),
+            **details,
             "modelHistory": model_history,
             "knowledgeQuery": query,
             "querySource": "llm" if rewritten_query else "input" if query else "none",
@@ -403,6 +401,45 @@ class ContextAgent(BaseAutonomousAgent):
             ),
         )
 
+    def _conversation_memory(
+        self, board: CollaborationBlackboard, model_input: str, lightweight: bool,
+    ) -> tuple[list[AiMessage], str, str, dict]:
+        settings = self.services.settings
+        history = self._load_history(board)
+        if settings.memory_compaction_enabled and settings.memory_segments_enabled and not board.is_new_session:
+            store = MemorySegmentStore(
+                self.services.db, self.services.user.id, self.services.session.id, settings.memory_segment_size,
+            )
+            plan = store.load(recent_message_count(settings, lightweight), cached=history)
+            if plan.pending or plan.segments:
+                # The main field summarizes either the unfinished tail or a single
+                # complete block. A simultaneous catch-up gets a separate field.
+                block = plan.target.messages if plan.target else []
+                primary = HistoryWindow(plan.tail or block, plan.recent)
+                summary, query, extra = self._prepare_memory_and_query(
+                    primary, model_input, needs_query=not lightweight, extra_block=block if plan.tail else [],
+                )
+                compacted, brief, details = assemble_segmented_memory(
+                    store, plan, settings, model_input,
+                    block_summary=extra if plan.tail else summary,
+                    tail_summary=summary if plan.tail else "",
+                )
+                return compacted, brief, query, {**details, "recentMessageCount": len(plan.recent)}
+            window = HistoryWindow(plan.tail, plan.recent)
+        else:
+            window = split_history_for_prompt(history, settings, lightweight=lightweight)
+
+        summary, query, _ = self._prepare_memory_and_query(window, model_input, needs_query=not lightweight)
+        compacted, brief = compact_history_for_prompt(window, settings, semantic_brief=summary)
+        return compacted, brief, query, {
+            "summarySource": "llm" if summary else "rules" if window.older else "none",
+            "olderMessageCount": len(window.older),
+            "recentMessageCount": len(window.recent),
+            "segmentCount": 0,
+            "recalledSegments": [],
+            "tailMessageCount": len(window.older),
+        }
+
     def _load_history(self, board: CollaborationBlackboard | None = None) -> list[AiMessage]:
         from app.models.entities import ChatMessage
 
@@ -413,7 +450,7 @@ class ContextAgent(BaseAutonomousAgent):
             return history
         rows = (
             self.services.db.query(ChatMessage)
-            .filter(ChatMessage.session_id == self.services.session.id)
+            .filter(ChatMessage.session_id == self.services.session.id, ChatMessage.user_id == self.services.user.id)
             .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
             .limit(self.services.settings.redis_memory_max_messages)
             .all()
@@ -430,17 +467,22 @@ class ContextAgent(BaseAutonomousAgent):
         model_input: str,
         *,
         needs_query: bool,
-    ) -> tuple[str, str]:
+        extra_block: list[AiMessage] | None = None,
+    ) -> tuple[str, str, str]:
         """Ask once for the needed fields. Empty results fall back independently."""
         fields = {}
         data: dict[str, Any] = {}
-        if window.older:
-            fields["memoryBrief"] = (
-                "仅概括 olderHistory，提炼学生陈述的事实、偏好、未解决的问题和已给过的建议。"
-                "区分学生陈述与助手建议，不编造诊断或风险等级。禁止把 recentHistory 或 currentInput 写入摘要。"
-                f"用中文写 1-3 个要点，合计不超过 {self.services.settings.memory_summary_max_chars} 字。"
-            )
-            data["olderHistory"] = [m.model_dump() for m in window.older]
+        for messages, key, field_name in (
+            (window.older, "olderHistory", "memoryBrief"),
+            (extra_block, "segmentHistory", "segmentBrief"),
+        ):
+            if messages:
+                fields[field_name] = (
+                    f"只概括 {key} 的原文，禁止混入其他字段的内容。保留学生陈述的事实、偏好和未解决的问题，"
+                    "将助手建议与学生实际行动区分开，不作诊断或风险分级。"
+                    f"用中文写 1-3 个要点，不超过 {self.services.settings.memory_summary_max_chars} 字。"
+                )
+                data[key] = [m.model_dump() for m in messages]
         if needs_query:
             fields["knowledgeQuery"] = (
                 "以 currentInput 为主，用 recentHistory 和已有的 olderHistory 补全指代，"
@@ -449,7 +491,7 @@ class ContextAgent(BaseAutonomousAgent):
             data["recentHistory"] = [m.model_dump() for m in window.recent]
             data["currentInput"] = model_input
         if not fields:
-            return "", ""
+            return "", "", ""
 
         messages = [
             AiMessage(
@@ -466,15 +508,15 @@ class ContextAgent(BaseAutonomousAgent):
         try:
             raw = self.client().complete(messages)
         except Exception:
-            return "", ""
+            return "", "", ""
 
         parsed = _parse_json_object(raw)
-        summary = parsed.get("memoryBrief")
-        query = parsed.get("knowledgeQuery")
-        return (
-            summary.strip() if window.older and isinstance(summary, str) else "",
-            PrivacySanitizer().sanitize(query).strip() if needs_query and isinstance(query, str) else "",
-        )
+
+        def result(key: str) -> str:
+            value = parsed.get(key)
+            return PrivacySanitizer().sanitize(value).strip() if key in fields and isinstance(value, str) else ""
+
+        return result("memoryBrief"), result("knowledgeQuery"), result("segmentBrief")
 
 
 class ResponseAgent(BaseAutonomousAgent):

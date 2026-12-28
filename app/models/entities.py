@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -46,6 +46,7 @@ class ChatSession(Base):
 
     user: Mapped[UserAccount] = relationship(back_populates="sessions")
     messages: Mapped[list["ChatMessage"]] = relationship(back_populates="session", cascade="all, delete-orphan")
+    memory_segments: Mapped[list["ChatMemorySegment"]] = relationship(cascade="all, delete-orphan")
 
     def touch(self) -> None:
         self.updated_at = now()
@@ -62,6 +63,27 @@ class ChatMessage(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
     session: Mapped[ChatSession] = relationship(back_populates="messages")
+
+
+class ChatMemorySegment(Base):
+    __tablename__ = "chat_memory_segments"
+    __table_args__ = (
+        UniqueConstraint(
+            "session_id", "user_id", "message_count", "ordinal", "start_message_id", "end_message_id",
+            name="uq_chat_memory_segment_range",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("user_accounts.id"))
+    session_id: Mapped[int] = mapped_column(ForeignKey("chat_sessions.id", ondelete="CASCADE"))
+    ordinal: Mapped[int] = mapped_column(Integer)
+    start_message_id: Mapped[int] = mapped_column(ForeignKey("chat_messages.id", ondelete="CASCADE"))
+    end_message_id: Mapped[int] = mapped_column(ForeignKey("chat_messages.id", ondelete="CASCADE"))
+    message_count: Mapped[int] = mapped_column(Integer)
+    summary: Mapped[str] = mapped_column(Text)
+    summary_source: Mapped[str] = mapped_column(String(16))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
 
 class KnowledgeChunk(Base):

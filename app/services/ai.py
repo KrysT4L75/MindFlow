@@ -195,9 +195,9 @@ class AiClient:
         if system.startswith("你是 ContextAgent"):
             data = json.loads(last)
             result = {}
-            if "memoryBrief" in system:
-                older = data["olderHistory"]
-                result["memoryBrief"] = "模拟摘要：" + "；".join(m["content"][:40] for m in older)
+            for key, field in (("olderHistory", "memoryBrief"), ("segmentHistory", "segmentBrief")):
+                if key in data:
+                    result[field] = "模拟摘要：" + "；".join(m["content"][:40] for m in data[key])
             if "knowledgeQuery" in system:
                 result["knowledgeQuery"] = data["currentInput"][:60]
             return json.dumps(result, ensure_ascii=False)

@@ -8,5 +8,7 @@ data/*.db
 data/*.sqlite
 data/*.xlsx
 data/chroma/
+data/chroma-memory/
+data/memory-model/
 target/
 .DS_Store
