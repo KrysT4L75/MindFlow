@@ -1,7 +1,9 @@
 import asyncio
 import json
 import unittest
+from datetime import datetime
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -167,6 +169,109 @@ class TieredContextAndChatSafetyIntegrationTests(unittest.TestCase):
     def tearDown(self):
         self.db.close()
         self.engine.dispose()
+
+    def _runtime_with_context_client(self, client, **overrides):
+        settings = _test_settings(lightweight_chat_history_messages=None, **overrides)
+        runtime = EventDrivenAgentRuntimeService(self.db, settings)
+        original = runtime.model_registry.client_for
+        runtime.model_registry.client_for = lambda name: client if name == "ContextAgent" else original(name)
+        runtime.knowledge.retrieve = Mock(return_value=[])
+        return runtime
+
+    def test_long_chat_uses_same_older_prefix_on_database_refill_and_cache_hit(self):
+        history = [
+            AiMessage(role="user" if i % 2 else "assistant", content=f"[第{i}条]")
+            for i in range(1, 21)
+        ]
+        self.db.add_all([
+            ChatMessage(user_id=self.student.id, session_id=self.session.id, role=m.role.upper(), content=m.content)
+            for m in history
+        ])
+        self.db.flush()
+        # All 22 rows tie on time. Only the last 20 by ID belong in the cache.
+        self.db.query(ChatMessage).update({ChatMessage.created_at: datetime(2025, 1, 1)})
+        self.db.commit()
+        client = Mock()
+        client.complete.return_value = '{"memoryBrief":"之前选好了排序算法。","knowledgeQuery":"多余字段"}'
+        runtime = self._runtime_with_context_client(client, redis_memory_max_messages=20)
+        runtime.memory.load_recent = Mock(return_value=[])
+        runtime.memory.replace = Mock()
+        question = "接着写 Python 代码"
+        cold = runtime.run(self.student, self.session, question, question)
+        runtime.memory.replace.assert_called_once_with(self.session.public_id, history)
+        runtime.memory.load_recent.return_value = runtime.memory.replace.call_args.args[1]
+        warm = runtime.run(self.student, self.session, question, question)
+
+        self.assertEqual(client.complete.call_count, 2)
+        for call in client.complete.call_args_list:
+            system, request = call.args[0]
+            self.assertNotIn("knowledgeQuery", system.content)
+            self.assertEqual(json.loads(request.content), {"olderHistory": [m.model_dump() for m in history[:12]]})
+        runtime.knowledge.retrieve.assert_not_called()
+        self.assertEqual(cold.response_messages, warm.response_messages)
+        self.assertEqual(warm.response_messages[-9:-1], history[12:])
+        self.assertEqual(warm.response_messages[-1], AiMessage(role="user", content=question))
+        self.assertEqual(warm.memory_brief, "之前选好了排序算法。")
+        self.assertEqual(sum(m.content.count(warm.memory_brief) for m in warm.response_messages), 1)
+        context = next(a.payload for a in warm.collaboration_artifacts if a.kind == "context")
+        self.assertEqual((context["olderMessageCount"], context["recentMessageCount"]), (12, 8))
+        self.assertEqual(context["knowledgeQuery"], "")
+
+    def test_partial_output_and_timeout_fall_back_independently_without_a_second_call(self):
+        history = [AiMessage(role="user", content=f"[消息{i}]") for i in range(1, 21)]
+        question = "本轮的考试焦虑怎么办"
+        cases = [
+            (TimeoutError(), "rules", "input"),
+            ("invalid json", "rules", "input"),
+            ('[{"memoryBrief":"错误结构","knowledgeQuery":"错误结构"}]', "rules", "input"),
+            ('{"memoryBrief":"  ","knowledgeQuery":"考试备考"}', "rules", "llm"),
+            ('{"memoryBrief":"早期困扰","knowledgeQuery":[]}', "llm", "input"),
+            ('```json\n{"memoryBrief":"早期困扰","knowledgeQuery":"考试备考"}\n```', "llm", "llm"),
+        ]
+        for response, summary_source, query_source in cases:
+            with self.subTest(response=response):
+                client = Mock()
+                client.complete.side_effect = [response]
+                runtime = self._runtime_with_context_client(client)
+                runtime.memory.load_recent = Mock(return_value=history)
+                result = runtime.run(self.student, self.session, question, question)
+                client.complete.assert_called_once()
+                context = next(a.payload for a in result.collaboration_artifacts if a.kind == "context")
+                self.assertEqual((context["summarySource"], context["querySource"]), (summary_source, query_source))
+                query = "考试备考" if query_source == "llm" else question
+                runtime.knowledge.retrieve.assert_called_once_with(query, runtime.settings.knowledge_top_k)
+                if summary_source == "rules":
+                    self.assertIn("[消息1]", result.memory_brief)
+                    self.assertIn("[消息12]", result.memory_brief)
+                else:
+                    self.assertEqual(result.memory_brief, "早期困扰")
+                text = "\n".join(m.content for m in result.response_messages)
+                self.assertEqual(text.count(result.memory_brief), 1)
+                self.assertEqual(text.count(question), 1)
+                for item in history[12:]:
+                    self.assertEqual(text.count(item.content), 1)
+                self.assertEqual(result.response_messages[-9:-1], history[12:])
+
+    def test_model_request_prompt_and_retrieval_are_sanitized_and_bounded(self):
+        client = Mock()
+        client.complete.return_value = json.dumps({
+            "memoryBrief": "联系 13800138000 " + "旧" * 100, "knowledgeQuery": "user@example.com " + "词" * 100,
+        })
+        runtime = self._runtime_with_context_client(client, memory_summary_max_chars=36)
+        history = [AiMessage(role="user", content="请联系 13800138000")] * 9
+        runtime.memory.load_recent = Mock(return_value=history)
+        question = "我最近很焦虑"
+        result = runtime.run(self.student, self.session, question, question)
+        request = client.complete.call_args.args[0][-1].content
+        self.assertNotIn("13800138000", request)
+        self.assertIn("[已脱敏]", request)
+        self.assertNotIn("13800138000", str(result.response_messages))
+        self.assertIn("[已脱敏]", result.memory_brief)
+        self.assertEqual(len(result.memory_brief), 36)
+        query = runtime.knowledge.retrieve.call_args.args[0]
+        self.assertNotIn("user@example.com", query)
+        self.assertIn("[已脱敏]", query)
+        self.assertEqual(len(query), 60)
 
     def test_chat_low_uses_lightweight_context_preserves_history_and_skips_llm_and_rag(self):
         settings = _test_settings()

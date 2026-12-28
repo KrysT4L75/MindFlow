@@ -86,16 +86,6 @@ class _SlowParallelAgent:
         )
 
 
-class _CountingAi:
-    def __init__(self, response_text: str):
-        self.response_text = response_text
-        self.calls = 0
-
-    def complete(self, messages):
-        self.calls += 1
-        return self.response_text
-
-
 class ParallelCoordinatorAndContextMergeTests(unittest.TestCase):
     def test_parallel_round_runs_thread_safe_agents_concurrently_with_deterministic_order(self):
         settings = SimpleNamespace(
@@ -140,13 +130,14 @@ class ParallelCoordinatorAndContextMergeTests(unittest.TestCase):
             db.add(session)
             db.commit()
 
-            # Case 1: Short history (2 messages <= 4) -> deterministic brief + 1 rewrite call.
-            short_ai = _CountingAi("期末 考试 失眠 压力")
+            # Short history needs a query only. Even a spurious summary must be ignored.
+            short_ai = Mock()
+            short_ai.complete.return_value = json.dumps({"knowledgeQuery": "期末 考试 失眠 压力", "memoryBrief": "多余摘要"})
             short_history = [
                 AiMessage(role="user", content="最近考试压力大"),
                 AiMessage(role="assistant", content="我听到你压力很大"),
             ]
-            settings = _settings(context_llm_summary_min_messages=4)
+            settings = _settings()
             services = AgentRuntimeServices(
                 db=db,
                 settings=settings,
@@ -167,37 +158,76 @@ class ParallelCoordinatorAndContextMergeTests(unittest.TestCase):
                 model_input="昨晚又失眠了很焦虑",
             )
             turn_short = agent.act(AgentTask(id="task:gather-context", title="Gather"), board)
-            self.assertEqual(short_ai.calls, 1)
+            short_ai.complete.assert_called_once()
+            self.assertNotIn("memoryBrief", short_ai.complete.call_args.args[0][0].content)
             self.assertEqual(turn_short.artifacts[0].payload["contextMode"], "full")
             self.assertEqual(turn_short.artifacts[0].payload["knowledgeQuery"], "期末 考试 失眠 压力")
+            self.assertEqual(turn_short.artifacts[0].payload["summarySource"], "none")
+            self.assertEqual(turn_short.artifacts[0].payload["modelHistory"][:-1], short_history)
 
-            # Case 2: Long history (6 messages > 4) -> 1 combined JSON call for both brief and query.
-            long_ai = _CountingAi(
-                json.dumps({"memoryBrief": "持续备考压力与连续失眠。", "knowledgeQuery": "考试焦虑 失眠 应对"}, ensure_ascii=False)
-            )
-            long_history = [AiMessage(role="user" if i % 2 == 0 else "assistant", content=f"历史消息{i}") for i in range(6)]
+            long_ai = Mock()
+            long_ai.complete.return_value = json.dumps({"memoryBrief": "持续备考压力与连续失眠。", "knowledgeQuery": "考试焦虑 失眠 应对"})
+            long_history = [
+                AiMessage(role="user" if i % 2 else "assistant", content=f"历史消息[{i}]") for i in range(1, 21)
+            ]
             services.model_registry = SimpleNamespace(client_for=lambda name: long_ai)
             services.memory = SimpleNamespace(load_recent=lambda sid: long_history)
-            turn_long = agent.act(AgentTask(id="task:gather-context", title="Gather"), board)
-            self.assertEqual(long_ai.calls, 1)
-            self.assertEqual(turn_long.artifacts[0].payload["memoryBrief"], "持续备考压力与连续失眠。")
-            self.assertEqual(turn_long.artifacts[0].payload["knowledgeQuery"], "考试焦虑 失眠 应对")
+            services.knowledge = Mock()
+            services.knowledge.retrieve.return_value = [SearchResult(1, "sleep", "检索证据样本", 1.0)]
+            with patch("app.services.memory.summarize_history_for_memory") as rules:
+                context = agent.act(AgentTask(id="task:gather-context", title="Gather"), board).artifacts[0]
+            rules.assert_not_called()
+            long_ai.complete.assert_called_once()
+            request = json.loads(long_ai.complete.call_args.args[0][-1].content)
+            self.assertEqual(request["olderHistory"], [m.model_dump() for m in long_history[:12]])
+            self.assertEqual(request["recentHistory"], [m.model_dump() for m in long_history[12:]])
+            self.assertEqual(request["currentInput"], board.model_input)
+            self.assertEqual(context.payload["memoryBrief"], "持续备考压力与连续失眠。")
+            self.assertEqual(context.payload["knowledgeQuery"], "考试焦虑 失眠 应对")
+            services.knowledge.retrieve.assert_called_once_with("考试焦虑 失眠 应对", settings.knowledge_top_k)
+
+            reply = ResponseAgent(services).act(AgentTask(id="reply", title="Reply"), board.add_artifact(context))
+            prompt = reply.artifacts[0].payload["messages"]
+            self.assertEqual(prompt[-9:-1], long_history[12:])
+            self.assertEqual(prompt[-1], AiMessage(role="user", content=board.model_input))
+            text = "\n".join(m.content for m in prompt)
+            self.assertEqual(text.count(context.payload["memoryBrief"]), 1)
+            self.assertEqual(text.count(board.model_input), 1)
+            self.assertIn("检索证据样本", text)
+            self.assertIn("应用 skill", text)
+            for index, message in enumerate(long_history):
+                self.assertEqual(text.count(message.content), int(index >= 12))
         finally:
             db.close()
             engine.dispose()
 
     def test_context_boundary_mock_contract_and_malformed_output(self):
         ai = AiClient(_settings())
-        services = SimpleNamespace(settings=ai.settings, model_registry=SimpleNamespace(client_for=lambda _: ai))
+        services = SimpleNamespace(
+            settings=ai.settings, model_registry=SimpleNamespace(client_for=lambda _: ai),
+            private_memory=Mock(), knowledge=SimpleNamespace(retrieve=lambda q, k: []), memory=Mock(),
+            session_public_id="mock",
+        )
         agent = ContextAgent(services)
-        history = [AiMessage(role="user", content="Python 作业")] * 5
+        task = AgentTask(id="context", title="Context")
+        board = CollaborationBlackboard(turn_id="test", model_input="考试焦虑", user_input="考试焦虑")
+        history = [AiMessage(role="user", content=f"作业{i}") for i in range(9)]
         with patch.object(ai, "complete", wraps=ai.complete) as complete:
-            self.assertEqual(agent._prepare_memory_and_query(history[:4], "考试焦虑", "规则"), ("规则", "考试焦虑"))
-            brief, query = agent._prepare_memory_and_query(history, "考试焦虑", "规则")
-            self.assertNotEqual(brief, "规则")
-            self.assertEqual(query, "考试焦虑")
+            services.memory.load_recent.return_value = history[:8]
+            short = agent.act(task, board).artifacts[0].payload
+            self.assertEqual(short["summarySource"], "none")
+            self.assertEqual(short["knowledgeQuery"], "考试焦虑")
+            self.assertEqual(short["modelHistory"][:-1], history[:8])
+            services.memory.load_recent.return_value = history
+            long = agent.act(task, board).artifacts[0].payload
+            self.assertEqual(long["memoryBrief"], "模拟摘要：作业0")
+            self.assertEqual(long["knowledgeQuery"], "考试焦虑")
+            self.assertEqual(long["modelHistory"][1:-1], history[1:])
             complete.return_value = '{"memoryBrief": ["wrong type"], "knowledgeQuery": {}}'
-            self.assertEqual(agent._prepare_memory_and_query(history, "失眠", "规则"), ("规则", "失眠"))
+            failed = agent.act(task, board).artifacts[0].payload
+            self.assertEqual(failed["memoryBrief"], "学生近期关注：作业0")
+            self.assertEqual(failed["knowledgeQuery"], "考试焦虑")
+            self.assertEqual((failed["summarySource"], failed["querySource"]), ("rules", "input"))
             self.assertEqual(complete.call_count, 3)
 
     def test_database_agent_stays_on_caller_and_results_preserve_order(self):

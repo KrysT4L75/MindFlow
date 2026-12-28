@@ -192,17 +192,15 @@ class AiClient:
                 {"approved": decision.approved, "reason": decision.reason},
                 ensure_ascii=False,
             )
-        if "ContextAgent" in system:
-            current = last.partition("当前输入：\n")[2].partition("\n\n最近历史：")[0].strip()
-            query = (current or last or "校园心理支持")[:60]
+        if system.startswith("你是 ContextAgent"):
+            data = json.loads(last)
+            result = {}
+            if "memoryBrief" in system:
+                older = data["olderHistory"]
+                result["memoryBrief"] = "模拟摘要：" + "；".join(m["content"][:40] for m in older)
             if "knowledgeQuery" in system:
-                return json.dumps(
-                    {"memoryBrief": "学生近期持续关注当前困扰，需要温和、具体的支持建议。", "knowledgeQuery": query},
-                    ensure_ascii=False,
-                )
-            if "SUFFICIENT" in system:
-                return "SUFFICIENT"
-            return query
+                result["knowledgeQuery"] = data["currentInput"][:60]
+            return json.dumps(result, ensure_ascii=False)
         if "严格 JSON" in system:
             if has_high_risk_signal(last):
                 return '{"emotion":"HIGH_RISK","emotionScore":4.0,"risk":"HIGH","confidence":0.95,"summary":"检测到明确高风险表达"}'

@@ -23,7 +23,7 @@ Excel 台账：数据库登记，管理员按需用 openpyxl 导出
 
 说明：当前 Python 版只保留事件驱动多 Agent runtime，入口在 `app/agents/event_driven_runtime.py`。共享返回类型定义在 `app/agents/result.py`。默认尝试 Chroma 向量和 BM25 关键词两路召回。向量不可用时可单用 BM25，重排方式由独立配置决定。
 
-同轮独立任务共享黑板快照，UnderstandingAgent、SafetyAgent 和 ResponseAgent 可在线程池执行。使用数据库会话的 ContextAgent 留在调用线程。调度器按认领顺序写回结果。设置 AGENT_PARALLEL_ROUND_EXECUTION=false 可串行执行同一批任务。普通低风险聊天只取近期历史。完整路径在历史不超过 4 条时用规则摘要并改写查询，更长时一次生成摘要与查询。
+同轮独立任务共享黑板快照，UnderstandingAgent、SafetyAgent 和 ResponseAgent 可在线程池执行。使用数据库会话的 ContextAgent 留在调用线程。调度器按认领顺序写回结果。设置 AGENT_PARALLEL_ROUND_EXECUTION=false 可串行执行同一批任务。普通聊天和完整路径使用相同的[历史分段规则](#会话历史与摘要)。
 
 ## 目录结构
 
@@ -106,9 +106,27 @@ DATABASE_URL=mysql+pymysql://mindbridge:mindbridge@127.0.0.1:3306/mindbridge?cha
 REDIS_URL=redis://127.0.0.1:6379/0
 REDIS_MEMORY_TTL_SECONDS=86400
 REDIS_MEMORY_MAX_MESSAGES=40
+MEMORY_COMPACTION_ENABLED=true
+MEMORY_COMPACTION_RECENT_MESSAGES=8
+MEMORY_SUMMARY_MAX_CHARS=500
 ```
 
 完整聊天记录写入 MySQL 的 `chat_sessions`、`chat_messages` 等表。Redis 只保存每个会话最近 `REDIS_MEMORY_MAX_MESSAGES` 条短期上下文，并通过 `REDIS_MEMORY_TTL_SECONDS` 自动过期。
+
+### 会话历史与摘要
+
+从 v0.1.1 起，ContextAgent 按单条消息分段。用户和助手各发一次算两条，本轮提问单独追加。Redis 未命中时，按创建时间和消息 ID 从 MySQL 取同一范围的历史并回填。压缩只作用于本轮 Prompt，存储中的原始消息保持不变。
+
+以 20 条历史为例，最终 Prompt 包含系统指引、按需取回的知识和 Skill、**第 1～12 条的一份摘要**、**第 13～20 条的脱敏原文**，最后是当前问题。若取回 40 条，则压缩前 32 条，保留最近 8 条。保留条数由 `MEMORY_COMPACTION_RECENT_MESSAGES` 决定，普通聊天如需单独设置可用 `LIGHTWEIGHT_CHAT_HISTORY_MESSAGES`。旧版的 `CONTEXT_LLM_SUMMARY_MIN_MESSAGES` 不再生效。
+
+| 默认设置下的历史长度 | 普通低风险聊天 | 需要 RAG 的完整路径 |
+| --- | --- | --- |
+| 0～8 条 | 直接保留历史，ContextAgent 不调用模型 | 只改写检索词 |
+| 超过 8 条 | 只压缩较早历史，跳过检索 | 一次调用同时生成摘要和检索词 |
+
+完整路径把 `olderHistory`、`recentHistory` 和 `currentInput` 分区传给模型。只有 `olderHistory` 用于生成 `memoryBrief`。生成 `knowledgeQuery` 时可以参考上下文，补全当前问题的指代。摘要为空或格式错误时，只对同一段较早历史做规则摘录。检索词无效时，改用脱敏后的当前问题。两项分别校验，超时或整个结果无法解析时同时降级，无需第二次调用。
+
+排查时可在运行记录的 `context` 中查看 `olderMessageCount`、`recentMessageCount`、`summarySource` 和 `querySource`。`memoryBrief` 用于记录已选摘要，ResponseAgent 只从 `modelHistory` 读取一次。设置 `MEMORY_COMPACTION_ENABLED=false` 可关闭摘要，普通聊天保留近期原文，完整路径沿用 `CHAT_HISTORY_LIMIT` 的原文长度上限。
 
 ## Docker Compose 一键启动
 

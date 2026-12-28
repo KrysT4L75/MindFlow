@@ -11,7 +11,6 @@ class Settings(BaseSettings):
     agent_max_claims_per_agent: int = 3
     agent_final_acceptance_min_confidence: float = 0.6
     agent_parallel_round_execution: bool = True
-    context_llm_summary_min_messages: int = 4
     agent_model_default_provider: str = ""
     agent_model_default_model: str = ""
     agent_model_coordinator_provider: str = ""
@@ -80,7 +79,7 @@ class Settings(BaseSettings):
     memory_compaction_enabled: bool = True
     memory_compaction_recent_messages: int = 8
     memory_summary_max_chars: int = 500
-    lightweight_chat_history_messages: int = 8
+    lightweight_chat_history_messages: int | None = None
     output_guard_enabled: bool = True
     output_guard_llm_review_enabled: bool = True
     high_risk_stream_chunk_size: int = 4
